@@ -66,7 +66,7 @@ export function cppStressWrapper(adapter: Adapter): string {
   return cppProgram([...adapter.params, adapter.returns], '', `class Input {
   std::ifstream file;
 public:
-  explicit Input(const char* path) : file(path, std::ios::binary) {
+  explicit Input(const std::filesystem::path& path) : file(path, std::ios::binary) {
     file.exceptions(std::ios::failbit | std::ios::badbit);
   }
   unsigned char byte() { return static_cast<unsigned char>(file.get()); }
@@ -93,7 +93,7 @@ public:
     return values;
   }
 };
-std::string invoke(const char* file) {
+std::string invoke(const std::filesystem::path& file) {
   Input input(file);
 ${declarations}
   ${cppObservation(adapter)}
@@ -122,13 +122,34 @@ function cppProgram(types: Array<ValueType | 'void'>, branches: string, dynamicI
   const list = types.some(t => containsValueType(t, 'listnode'));
   const tree = types.some(t => containsValueType(t, 'treenode'));
   return `#include <bits/stdc++.h>
+#include <filesystem>
 #include <fstream>
 #include <locale>
+#ifdef _WIN32
+#include <charconv>
+#endif
 ${list ? 'struct ListNode { int val; ListNode* next; ListNode(int v=0,ListNode* n=nullptr):val(v),next(n){} };' : ''}
 ${tree ? 'struct TreeNode { int val; TreeNode *left,*right; TreeNode(int v=0,TreeNode* l=nullptr,TreeNode* r=nullptr):val(v),left(l),right(r){} };' : ''}
 namespace ap_runner {
 struct Invalid : std::runtime_error { using std::runtime_error::runtime_error; };
 struct Limit : std::runtime_error { Limit():std::runtime_error("Structured result exceeds the task output limit"){} };
+std::filesystem::path runnerPath(const char* value) {
+#ifdef _WIN32
+ const std::string encoded(value);
+ if(encoded.size()%2 != 0) throw Invalid("Invalid runner path");
+ std::string utf8(encoded.size()/2, '\\0');
+ for(size_t i=0; i<utf8.size(); ++i) {
+  const char* start=encoded.data()+i*2;
+  unsigned byte=0;
+  const auto parsed=std::from_chars(start,start+2,byte,16);
+  if(parsed.ec != std::errc{} || parsed.ptr != start+2) throw Invalid("Invalid runner path");
+  utf8[i]=static_cast<char>(byte);
+ }
+ return std::filesystem::u8path(utf8);
+#else
+ return value;
+#endif
+}
 std::string input(std::initializer_list<unsigned char> bytes) { std::string out; for(auto byte:bytes) out.push_back(static_cast<char>(byte)); return out; }
 bool utf8(const std::string& value) {
  for(size_t i=0;i<value.size();) { unsigned char c=value[i++]; if(c<128)continue; int count;unsigned int code;
@@ -165,7 +186,7 @@ namespace ap_runner {
 ${dynamicInvoke ?? `std::string invoke(int index) {switch(index) {${branches}};throw Invalid("Invalid test index");}`}
 }
 int main(int argc,char** argv) {
- try {if(argc!=4)throw std::runtime_error("Generated wrapper arguments are invalid");std::string output=ap_runner::invoke(${dynamicInvoke ? 'argv[1]' : 'std::stoi(argv[1])'});if(output.size()>std::stoull(argv[3]))throw ap_runner::Limit();std::ofstream file(argv[2],std::ios::binary);file.exceptions(std::ios::failbit|std::ios::badbit);file.write(output.data(),static_cast<std::streamsize>(output.size()));}
+ try {if(argc!=4)throw std::runtime_error("Generated wrapper arguments are invalid");std::string output=ap_runner::invoke(${dynamicInvoke ? 'ap_runner::runnerPath(argv[1])' : 'std::stoi(argv[1])'});if(output.size()>std::stoull(argv[3]))throw ap_runner::Limit();std::ofstream file(ap_runner::runnerPath(argv[2]),std::ios::binary);file.exceptions(std::ios::failbit|std::ios::badbit);file.write(output.data(),static_cast<std::streamsize>(output.size()));}
  catch(const ap_runner::Limit& error){std::cerr<<"ALGOPRACTICE_ERROR:output_limit:"<<error.what()<<"\\n";return 1;}
  catch(const ap_runner::Invalid& error){std::cerr<<"ALGOPRACTICE_ERROR:invalid_return:"<<error.what()<<"\\n";return 1;}
  catch(const std::exception& error){std::cerr<<"ALGOPRACTICE_ERROR:runtime_exception:"<<error.what()<<"\\n";return 1;}

@@ -9,7 +9,7 @@ import { javaDiagnostics, PYTHON_ACM_WRAPPER, PYTHON_COMPILE_CHECK, readPythonDi
 import { compilerPath, defaultRuntimePath } from './runtime-paths.ts';
 import { inspectRuntime } from './runtime-inspect.ts';
 import { isLanguage } from '../shared/languages.ts';
-import { nativeSources, type NativeSources } from './native-driver.ts';
+import { nativeFunctionPath, nativeSources, type NativeSources } from './native-driver.ts';
 import { nativeDiagnostics } from './native-diagnostics.ts';
 import { prepareCompilation } from './toolchain-env.ts';
 import type { Adapter, Diagnostic, RunEvent, RunOptions, RunRequest, RunResult, RunStatus, WireValue } from './types.ts';
@@ -153,7 +153,7 @@ export async function runCode(request: RunRequest, options: RunOptions = {}): Pr
       if(remaining<=0){result.status='output_limit';return result;}
       const output=path.join(directory,`result-${index}.json`);
       const diagnosticFile=path.join(directory,`diagnostic-${index}.json`);
-      const args=native ? request.mode==='acm'?[]:[String(index),output,String(remaining)] : request.language==='python'
+      const args=native ? request.mode==='acm'?[]:[String(index),nativeFunctionPath(request.language,output),String(remaining)] : request.language==='python'
         ? request.mode==='acm'?['-I','-X','utf8','wrapper.py',diagnosticFile]:['-I','-X','utf8','wrapper.py',String(index),output,String(remaining),diagnosticFile]
         : request.mode==='acm'?['-Xmx256m','-cp',directory,'Main']:['-Xmx256m','-cp',directory,'Main',String(index),output,String(remaining)];
       emit('run',{caseIndex:index});

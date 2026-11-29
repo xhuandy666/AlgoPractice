@@ -5,6 +5,11 @@ import { goDesignWrapper, goFunctionSource, goNodes, goStressWrapper, goWrapper 
 import { isDesignAdapter } from './design.ts';
 import type { RunRequest, TestCase } from './types.ts';
 
+// Windows narrows C++ main() argv to the active code page. Keep runner-owned paths lossless.
+export function nativeFunctionPath(language: RunRequest['language'], file: string): string {
+  return language === 'cpp' && process.platform === 'win32' ? Buffer.from(file, 'utf8').toString('hex') : file;
+}
+
 export interface NativeSources { binary: string; compileArgs: string[]; }
 export async function nativeSources(directory: string, request: RunRequest, cases: TestCase[] | 'dynamic'): Promise<NativeSources> {
   const binary = path.join(directory, process.platform === 'win32' ? 'program.exe' : 'program');

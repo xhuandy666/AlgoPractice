@@ -3,6 +3,7 @@ import { access, mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { runCode } from '../../src/runner/index.ts';
 import { prepareStressProgram } from '../../src/runner/stress.ts';
 import { inspectRuntime } from '../../src/runner/runtime-inspect.ts';
 import { defaultRuntimePath } from '../../src/runner/runtime-paths.ts';
@@ -221,16 +222,28 @@ test('四语言限制函数输出字节数，并继续执行后续合法输入',
   });
 });
 
-test('Windows C++ 函数式对拍在 Unicode 临时路径读写参数和结果', {
+test('Windows C++ 函数式运行与对拍在 Unicode 临时路径读写参数和结果', {
   skip: process.platform === 'win32' ? skip : 'Requires Windows.',
 }, async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'algopractice-题炼-🌱-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   t.mock.method(os, 'tmpdir', () => directory);
   const adapter: Adapter = { method: 'solve', params: ['int'], returns: 'int' };
-  const code = 'class Solution { public: int solve(int value) { return value + 1; } };';
+  const code = `#include <filesystem>
+class Solution {
+public:
+  int solve(int value) {
+    std::filesystem::current_path("..");
+    return value + 1;
+  }
+};`;
   const { program } = await prepare(t, 'cpp', code, adapter);
   const result = await program.run({ args: [41] }, timeout, signal());
   assert.equal(result.status, 'completed', JSON.stringify(result));
   assert.equal(result.actual, 42);
+  const practice = await runCode({
+    language: 'cpp', mode: 'function', code, adapter,
+    cases: [{ args: [41], expected: 42 }],
+  }, { runtimeRoot });
+  assert.equal(practice.status, 'passed', JSON.stringify(practice));
 });

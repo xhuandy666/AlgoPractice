@@ -222,16 +222,18 @@ test('end to end with the real store: a damaged practice.sqlite comes back from 
 function crashWithWal(file: string, applicationId: number, version: number): number {
   const schema = `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; ${SCHEMA_V11}
     PRAGMA application_id=${applicationId}; PRAGMA user_version=${version}; PRAGMA wal_checkpoint(TRUNCATE);`;
+  // The full schema can exceed Windows' process command-line limit.
   const child = spawnSync(process.execPath, ['--no-warnings', '-e', `
     const { DatabaseSync } = require('node:sqlite');
-    const { writeSync } = require('node:fs');
-    const db = new DatabaseSync(${JSON.stringify(file)});
-    db.exec(${JSON.stringify(schema)});
+    const { readFileSync, writeSync } = require('node:fs');
+    const { file, schema } = JSON.parse(readFileSync(0, 'utf8'));
+    const db = new DatabaseSync(file);
+    db.exec(schema);
     const { rootpage } = db.prepare("SELECT rootpage FROM sqlite_schema WHERE name = 'notes'").get();
     const { page_size } = db.prepare('PRAGMA page_size').get();
     db.exec("INSERT INTO problems VALUES ('committed to WAL')");
     writeSync(1, String((rootpage - 1) * page_size));
-    process.kill(process.pid, 'SIGKILL');`], { encoding: 'utf8' });
+    process.kill(process.pid, 'SIGKILL');`], { input: JSON.stringify({ file, schema }), encoding: 'utf8' });
   assert.equal(child.error, undefined, child.stderr);
   if (process.platform === 'win32') assert.ok(Number.isInteger(child.status) && child.status !== 0, child.stderr);
   else assert.equal(child.signal, 'SIGKILL', child.stderr);

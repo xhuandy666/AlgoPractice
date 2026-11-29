@@ -6,7 +6,7 @@ import { isStressLanguage, STRESS_INPUT_BYTES, STRESS_LIMITS, stressStdin, type 
 import { javaDiagnostics, pythonAcmWrapper, PYTHON_COMPILE_CHECK, readPythonDiagnostic } from './diagnostics.ts';
 import { cleanupRunDirectory, EXECUTION_MEMORY_LIMIT_BYTES } from './index.ts';
 import { nativeDiagnostics } from './native-diagnostics.ts';
-import { nativeSources } from './native-driver.ts';
+import { nativeFunctionPath, nativeSources } from './native-driver.ts';
 import { runProcess, type ProcessResult } from './process.ts';
 import { inspectRuntime } from './runtime-inspect.ts';
 import { compilerPath } from './runtime-paths.ts';
@@ -142,7 +142,7 @@ async function runInDirectory(options: {
   if (input.format === 'function') {
     const inputFile = path.join(directory, 'args.bin');
     await writeFile(inputFile, input.bytes, { mode: 0o600 });
-    args.push(inputFile, resultFile, String(EXECUTION_OUTPUT_BYTES));
+    args.push(nativeFunctionPath(program.language, inputFile), nativeFunctionPath(program.language, resultFile), String(EXECUTION_OUTPUT_BYTES));
   }
   if (invocation.diagnosticFile) args.push(diagnosticFile);
   const run = await runProcess(invocation.executable, args,
