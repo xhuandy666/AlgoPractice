@@ -404,7 +404,9 @@ export class LearningRepository {
       UNION ALL SELECT MIN(started_at), MAX(started_at) FROM attempts WHERE started_at >= ? AND started_at <= ?${attemptCondition}
       UNION ALL SELECT MIN(ended_at), MAX(ended_at) FROM attempts WHERE ended_at IS NOT NULL AND ended_at >= ? AND ended_at <= ?${attemptCondition}
       UNION ALL SELECT MIN(created_at), MAX(created_at) FROM runs WHERE created_at >= ? AND created_at <= ?${condition}
-      UNION ALL SELECT MIN(s.finished_at), MAX(s.finished_at) FROM official_submissions s WHERE ${officialWhere})`).get(...args, ...args, ...args, ...args, ...args) as Row;
+      UNION ALL SELECT MIN(s.finished_at), MAX(s.finished_at) FROM official_submissions s WHERE ${officialWhere}
+      UNION ALL SELECT MIN(confirmed_at), MAX(confirmed_at) FROM intake_manual_solves WHERE confirmed_at >= ? AND confirmed_at <= ?${condition})
+      `).get(...args, ...args, ...args, ...args, ...args, ...args) as Row;
     if (extent.low !== null) {
       const segments = localDaySegments(Date.parse(String(extent.low)), Date.parse(String(extent.high)), timeZone);
       const byDay = localDaySql('ms', segments).day, last = localDaySql('last_at', segments);
@@ -426,7 +428,7 @@ export class LearningRepository {
         FROM attempts WHERE started_at >= ? AND started_at <= ?${attemptCondition}`)} GROUP BY day`).all(...args) as Row[]) {
         attempts += row.count as number; day(date(row.day)).attempts = row.count as number;
       }
-      // Completion instants are run, official or end times of these attempts, all inside the extent above.
+      // Completion instants are inside the extent above, including manual solves confirmed after the run.
       for (const row of this.db.prepare(`SELECT ${byDay} AS day, COUNT(DISTINCT problem_id) AS count FROM ${timestamps('completed_at', `, problem_id
         FROM (${attemptCompletionsSql(input.attemptId ? 'a.id = ?' : '')}) WHERE completed_at >= ? AND completed_at <= ?`)} GROUP BY day`)
         .all(...(input.attemptId ? [input.attemptId, from, to] : [from, to])) as Row[]) {
@@ -444,12 +446,8 @@ export class LearningRepository {
       }
     }
     const solved = this.db.prepare(`SELECT COUNT(*) AS solved, COALESCE(SUM(official), 0) AS official FROM (
-      SELECT problem_id, MAX(official) AS official FROM (
-        SELECT a.problem_id, 0 AS official FROM runs r JOIN attempts a ON a.id = r.attempt_id
-          WHERE ${trustedPassSql('r')} AND r.created_at >= ? AND r.created_at <= ?${input.attemptId ? ' AND r.attempt_id = ?' : ''}
-        UNION ALL
-        SELECT a.problem_id, 1 AS official FROM official_submissions s JOIN attempts a ON a.id = s.attempt_id WHERE ${officialWhere}
-      ) GROUP BY problem_id)`).get(...args, ...args)!;
+      SELECT problem_id, MAX(source = 'official') AS official FROM problem_solve_evidence
+      WHERE observed_at >= ? AND observed_at <= ?${condition} GROUP BY problem_id)`).get(...args)!;
     for (const row of this.db.prepare(`SELECT learning_date AS date, COUNT(DISTINCT problem_id) AS count
       FROM problem_review_effective_events WHERE is_initial=0 AND observed_at>=? AND observed_at<=?${condition} GROUP BY learning_date`).all(...args) as Row[]) day(row.date as string).reviewCount = row.count as number;
     const reviewedItems = this.db.prepare(`SELECT COUNT(DISTINCT problem_id) AS count FROM problem_review_effective_events

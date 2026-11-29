@@ -17,6 +17,11 @@ import { runCode, runnerDriverVersion } from '../runner/index';
 import { inspectRuntime, recoverRuntimeInstallations } from '../runner/managed-runtime';
 import { RuntimeManager } from '../runner/runtime-manager';
 import { runtimeCompilationRoot } from '../runner/runtime-paths';
+import { prepareStressProgram } from '../runner/stress';
+import { prepareStressGenerator, probeStressNode } from './stress-generator';
+import { compareStressAnswer } from './stress-compare';
+import { runStressSession } from './stress-session';
+import { isStressLanguage, stressSupportReason, validateStressConfig, type StressCaseRun, type StressFill, type StressCaseResult, type SaveStressConfigInput, type StressLanguage, type StressResult, type StressSnapshot, type StressStart } from '../shared/stress';
 import { RunPreparations } from './run-preparation';
 import { selectPracticeFormat } from './practice-format';
 import { assertAnswerFormat, resolvePracticeSpec, defaultAcmTestConfig, nativeExpectedOutputSource, validateAcmTestConfig, type AnswerFormat, type AcmTestConfig } from '../shared/answer-format';
@@ -33,6 +38,11 @@ import type { ProblemPageFilter, NotePageFilter, AttemptPageFilter, RunPageFilte
 import type { Page, DraftOptions, RunOptions, SelfTestOptions } from '../shared/bridge';
 import { selfTestAdapter, validateSelfTestArguments } from '../shared/self-test';
 import { ImportService } from './import-service';
+import { registerAuthoringAi } from './authoring-ai-controller';
+import { registerIntake, intakeImageBytes } from './intake-controller';
+import { ProblemAssetService } from './problem-assets';
+import { normalizeProblemImage } from './problem-image-decoder';
+import { classifyIntakeRun } from '../shared/interview-intake';
 import { cachedMediaType } from './media-cache';
 import { SourceSession } from './source-session';
 import { createLogger } from './logger';
@@ -80,7 +90,7 @@ let rendererNotice: string | null = null;
 let reloadWhenIdleTimer: ReturnType<typeof setInterval> | null = null;
 let crashPromptOpen = false;
 let unresponsivePrompt: AbortController | null = null;
-let activeRun: { id: string; identity: { problemId: string; language: Language; code: string; scopeId: string; version: string | undefined; optionsKey?: string }; controller: AbortController; promise: Promise<RunArchive | RunResult> } | null = null;
+let activeRun: { id: string; identity: { problemId: string; language: Language; code: string; scopeId: string; version: string | undefined; optionsKey?: string }; controller: AbortController; stressLanguages?: StressLanguage[]; promise: Promise<RunArchive | RunResult | StressResult | StressCaseResult> } | null = null;
 let runtimes: RuntimeManager;
 const preparations = new RunPreparations();
 const runtimeStates = new Map<Language, RuntimeState>();
@@ -88,7 +98,7 @@ const runtimeChecks = new Map<Language, Promise<RuntimeState>>();
 const runtimeStateEpochs = new Map<Language, number>();
 let runtimeNotices: string[] = [];
 let reminderTimer: ReturnType<typeof setTimeout> | null = null;
-let config: { runtimes: Partial<Record<Language, string>>; reminder: { dueAt: string; deliveredAt?: string } | null; autoInstallRuntimes?: boolean; answerFormats?: Record<string, AnswerFormat>; automaticUpdates?: boolean;
+let config: { runtimes: Partial<Record<Language, string>>; reminder: { dueAt: string; deliveredAt?: string } | null; autoInstallRuntimes?: boolean; answerFormats?: Record<string, AnswerFormat>; automaticUpdates?: boolean; stressNodePath?: string;
   /** Device-specific folder for copies of the automatic backups; never part of a backup. */
   backupMirror?: { directory: string; installId: string };
   /** Kept when copies are turned off, so turning them on again keeps managing (and pruning) the same copies. */
@@ -136,7 +146,7 @@ function invalidateRuntimeState(language: Language): void {
 }
 function guardEnvironmentMutation(language?: Language, allowInstalling = false): void {
   if (quitting || maintenance.phase !== 'idle' || interviews?.starting || interviews?.active()) throw new Error('应用或面试状态已变化，请在当前会话结束后重试。');
-  if (language && (activeRun?.identity.language === language || (runtimes.state(language).busy && (!allowInstalling || runtimes.state(language).phase === 'uninstalling')))) throw new Error('此语言正在使用，请等待任务完成后重试。');
+  if (language && (activeRun?.identity.language === language || activeRun?.stressLanguages?.some(item => item === language) || (runtimes.state(language).busy && (!allowInstalling || runtimes.state(language).phase === 'uninstalling')))) throw new Error('此语言正在使用，请等待任务完成后重试。');
 }
 async function runtimeState(language: Language, force = false): Promise<RuntimeState> {
   if (!force && runtimeStates.has(language)) return runtimeStates.get(language)!;
@@ -176,6 +186,112 @@ function workspace(id: string, language: Language, scope = 'practice', requested
   return { problem, spec, latestVersion: current.version, attempt, draft,
     history: runs ? runs.items.map(row => toArchive(store.getRun(row.id)!)) : [], historyTotal: runs?.total ?? 0 };
 }
+/** Ordinary runs, shrink, generators and a personal case share one foreground task and the same restore/quit barrier. */
+function withStressSlot<T extends StressResult | StressCaseResult>(runId: string, identity: NonNullable<typeof activeRun>['identity'],
+  languages: StressLanguage[], task: (signal: AbortSignal)=>Promise<T>): Promise<T> {
+  if (activeRun || quitting || maintenance.phase !== 'idle' || interviews.starting || interviews.active()) throw new Error('请先停止当前运行或结束面试。');
+  const unique = [...new Set(languages)], releases: (()=>void)[] = [];
+  const controller = new AbortController();
+  try { for (const lang of unique) releases.push(runtimes.retain(lang,'run')); }
+  catch (error) { releases.forEach(release=>release()); throw error; }
+  const promise = Promise.resolve().then(()=>task(controller.signal)).finally(()=>{
+    releases.forEach(release=>release());
+    if (activeRun?.controller === controller) activeRun=null;
+  });
+  activeRun = { id:runId, identity, stressLanguages:unique, controller, promise };
+  return promise;
+}
+async function stressExecutable(language: Language, signal: AbortSignal) {
+  const runtime = await inspectSelectedRuntime(language, signal);
+  signal.throwIfAborted();
+  if (runtime.status !== 'ready') {
+    invalidateRuntimeState(language); throw new Error(`${languageLabel(language)} 环境未就绪，请前往运行环境配置。`);
+  }
+  return runtime.executable;
+}
+function prepareFor(format: AnswerFormat, adapter?: StressSnapshot['adapter']) {
+  return async (language: Language, code: string, signal: AbortSignal) => {
+    const executable = await stressExecutable(language, signal);
+    return prepareStressProgram({ language, code, answerFormat:format, adapter, executable, runtimeRoot:compilationRootFor(language, executable), signal });
+  };
+}
+function startStress(value: unknown): Promise<StressResult> {
+  const input = value as Partial<StressStart> | null;
+  if (!input || !isStressLanguage(input.candidateLanguage) || !['generate','current','original','shrink'].includes(input.kind ?? '')) throw new Error('对拍请求无效。');
+  const { answerFormat, candidateLanguage, kind } = input;
+  assertAnswerFormat(answerFormat);
+  const runId=idValue(input.runId), problemId=idValue(input.problemId), scopeId=scopeValue(input.scopeId);
+  const saved = kind === 'generate' ? null : store.getStressCounterexampleById(problemId,answerFormat,idValue(input.counterexampleId)) ?? null;
+  if (kind !== 'generate' && (!saved || saved.runId !== idValue(input.counterexampleId))) throw new Error('已保存的反例发生变化，请重新读取。');
+  let snapshot: StressSnapshot;
+  if ((kind === 'original' || kind === 'shrink') && saved) {
+    snapshot=saved.snapshot;
+  } else {
+    const state=workspace(problemId,candidateLanguage,scopeId,answerFormat);
+    if (state.problem.version !== idValue(input.problemVersion)) throw new Error('题面版本已变化，请重新打开题目。');
+    const runConfig=validateStressConfig(input.config), spec=state.spec!.content;
+    if (runConfig.oracleSource) {
+      const source = runConfig.oracleSource;
+      const record = store.getSubmissionHistoryDetail(source.source, source.id);
+      if (record.problemId !== problemId || record.answerFormat !== answerFormat || record.language !== runConfig.oracleLanguage
+          || record.problemVersion !== source.problemVersion || record.codeHash !== source.codeHash || record.code !== runConfig.oracleCode)
+        throw new Error('参考解与选取的历史版本不符，请重新导入或使用手写参考解。');
+    }
+    if (answerFormat==='function' && (!spec.adapter || spec.adapter.kind==='design')) throw new Error('对拍支持普通函数，设计题请改用 ACM。');
+    if (answerFormat==='acm' && input.acmCompare!==undefined && input.acmCompare!=='normalized' && input.acmCompare!=='exact') throw new Error('ACM 比对规则无效。');
+    snapshot={ problemId, answerFormat, problemVersion:state.problem.version, candidateLanguage, candidateCode:codeValue(input.candidateCode), config:runConfig,
+      ...(answerFormat==='acm' ? { acmCompare:input.acmCompare ?? spec.acmCompare ?? 'normalized' } : { adapter:spec.adapter as StressSnapshot['adapter'] }) };
+  }
+  const generator = kind === 'generate' ? snapshot.config.generator : undefined;
+  if (kind==='generate') {
+    const reason=stressSupportReason(snapshot.adapter,answerFormat,generator);
+    if (reason) throw new Error(reason);
+    if (generator?.kind==='script' && generator.language==='node' && (!config.stressNodePath || config.stressNodePath!==generator.nodePath))
+      throw new Error('请先在本机选择 Node 可执行文件，再运行生成脚本。');
+  }
+  if (!snapshot.config.oracleCode.trim() || !snapshot.candidateCode.trim()) throw new Error('请先填写待测代码和参考解。');
+  const languages=[snapshot.candidateLanguage,snapshot.config.oracleLanguage];
+  if (generator?.kind==='script' && generator.language==='python') languages.push('python');
+  let replay=saved;
+  if (input.useReduced && saved && kind!=='shrink') {
+    if (!saved.reduction) throw new Error('这个反例尚无已验证的缩减版本。');
+    replay={ ...saved, input:saved.reduction.input, model:saved.reduction.model };
+  }
+  return withStressSlot(runId,{problemId,language:snapshot.candidateLanguage,code:snapshot.candidateCode,scopeId,version:snapshot.problemVersion,optionsKey:'stress'},languages,async signal=>{
+    const result=await runStressSession(snapshot,runId,replay,signal,prepareFor(answerFormat,snapshot.adapter),event=>{
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('stress:progress',event);
+    },{ shrink:kind==='shrink' && saved ? saved : undefined,
+      createGenerator:signal=>prepareStressGenerator({ snapshot,signal,resolvePython:signal=>stressExecutable('python',signal) }) });
+    if (kind==='generate' && result.status==='counterexample' && result.counterexample) store.saveStressCounterexample(result.counterexample);
+    if (kind==='shrink' && saved && result.reduction) store.saveStressReduction(problemId,answerFormat,saved.runId,result.reduction);
+    return result;
+  });
+}
+
+function stressPracticeTarget(input: Partial<StressFill | StressCaseRun> | null) {
+  if (!input) throw new Error('个人用例参数无效。');
+  const problemId=idValue(input.problemId), language=languageValue(input.language), scopeId=scopeValue(input.scopeId);
+  assertAnswerFormat(input.answerFormat);
+  const answerFormat=input.answerFormat, state=workspace(problemId,language,scopeId,answerFormat);
+  if (state.problem.version!==idValue(input.problemVersion)) throw new Error('题面版本已变化，请重新核对。');
+  return {problemId,language,scopeId,answerFormat,problemVersion:state.problem.version};
+}
+function runPersonalStressCase(value: unknown): Promise<StressCaseResult> {
+  const input=value as Partial<StressCaseRun>;
+  const target=stressPracticeTarget(input), runId=idValue(input.runId), caseId=idValue(input.caseId), code=codeValue(input.code);
+  const item=store.stressPersonalCases(target.problemId,target.answerFormat).find(c=>c.id===caseId);
+  if (!item || item.problemVersion!==target.problemVersion) throw new Error('个人用例不属于当前题目版本。');
+  return withStressSlot(runId,{problemId:target.problemId,language:target.language,code,scopeId:target.scopeId,version:target.problemVersion,optionsKey:'stress-case'},[target.language],async signal=>{
+    const program=await prepareFor(target.answerFormat,item.adapter)(target.language,code,signal);
+    try {
+      const observation=await program.run(item.input,item.timeoutMs ?? 1000,signal);
+      const passed=observation.status==='completed' && observation.actual!==undefined
+        ? compareStressAnswer(item,observation.actual,item.expected) : observation.status==='runtime_error' || observation.status==='timeout' ? false : null;
+      return {runId,caseId,passed,observation,expected:item.expected};
+    } finally { await program.dispose(); }
+  });
+}
+
 function beginPractice(id: string, language: Language, scope = 'practice', format?: AnswerFormat) {
   const state = workspace(id, language, scope, format);
   if (!state.attempt) store.startAttempt({ problemId: id, language, problemVersion: state.problem.version, problemSnapshot: jsonValue(state.problem.content), draftScopeId: scope, answerFormat: state.spec!.answerFormat, specVersion: state.spec!.specVersion });
@@ -404,8 +520,10 @@ else {
     await recoverInterruptedRestore(dataDirectory);
     let interrupted = 0;
     const opened = await openWithRecovery({ dataDirectory, appVersion: app.getVersion(), inspectSnapshot: PracticeStore.inspectBackupSnapshot, log,
-      open: () => {
-        const candidate = new PracticeStore(join(dataDirectory, 'practice.sqlite'));
+      open: async () => {
+        const dbPath = join(dataDirectory, 'practice.sqlite');
+        await PracticeStore.prepareDatabaseUpgrade(dbPath);
+        const candidate = new PracticeStore(dbPath);
         try {
           interrupted = candidate.recoverInterruptedRuns(); candidate.recoverImportJobs();
           for (const demo of demoProblems) if (!candidate.getProblem(demo.id)) candidate.upsertProblem(demoContent(demo));
@@ -417,6 +535,14 @@ else {
       ask: async prompt => (await dialog.showMessageBox({ type: 'error', title: prompt.title, message: prompt.message, detail: prompt.detail, buttons: prompt.buttons, defaultId: prompt.defaultId, cancelId: prompt.cancelId, noLink: true })).response });
     if ('quit' in opened) { readyToQuit = true; app.quit(); return; }
     store = opened.store;
+    const intakeAssets = new ProblemAssetService(dataDirectory, normalizeProblemImage);
+    await intakeAssets.cleanup(store.getInterviewImageReferences()).catch(() => log('intake.cleanup', {result:'deferred'}));
+    registerIntake(handle, () => store, intakeAssets, changed);
+    const clearAuthoring = registerAuthoringAi({
+      handle, store:()=>store, service:()=>learning.authoringAi, epoch:()=>interviews?.epoch ?? 0,
+      allowed:()=>!quitting && !closePending && maintenance.phase==='idle' && !interviews?.starting && !interviews?.active(),
+      readImage:(draftId,problemId,hash)=>intakeImageBytes(intakeAssets,store,problemId,hash,draftId),
+    });
     sourceSession = new SourceSession();
     official = new OfficialService(store, sourceSession.officialJudge, { onUpdate: record => { if (win && !win.isDestroyed() && maintenance.phase === 'idle') { win.webContents.send('official:event', record); changed(); learning?.officialCompleted(record); } } });
     official.recover();
@@ -432,6 +558,22 @@ else {
     const rendererRoot = resolve(__dirname, 'renderer');
     protocol.handle('algopractice', async request => {
       const url = new URL(request.url);
+      if (url.hostname === 'app' && request.method === 'GET' && url.pathname.startsWith('/intake-images/')) {
+        const parts = /^\/intake-images\/(custom-[a-f0-9-]{36})\/([a-f0-9]{64})\.png$/.exec(url.pathname);
+        if (!parts) return new Response('Unavailable', {status:404});
+        try {
+          const [,problemId,hash] = parts, draftId = url.searchParams.get('draft') ?? undefined;
+          const allowed = () => {
+            const active = interviews?.active();
+            if (active?.mode === 'strict' && (draftId || !active.items.some(i => i.problem.id === problemId && i.problem.content.intake?.images.some(image=>image.hash===hash))))
+              throw new Error('此图片不属于当前面试。');
+          };
+          return await maintenance.run('intake:read-image', async () => {
+            allowed(); const bytes = await intakeImageBytes(intakeAssets,store,problemId,hash,draftId); allowed();
+            return new Response(new Uint8Array(bytes),{headers:{'Content-Type':'image/png','X-Content-Type-Options':'nosniff','Cache-Control':'no-store'}});
+          });
+        } catch { return new Response('Unavailable', {status:404}); }
+      }
       if (url.hostname === 'app' && request.method === 'GET' && /^\/attachment\/[a-f0-9]{64}$/.test(url.pathname)) {
         try { interviews?.assertChannel('attachment:read'); return await maintenance.run('attachment:read', async () => { const { attachment, bytes } = await learning.attachments.read(url.pathname.slice('/attachment/'.length)); if (!attachment.mimeType.startsWith('image/')) return new Response('Use attachment export', { status: 403 }); return new Response(new Uint8Array(bytes), { headers: { 'Content-Type': attachment.mimeType, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' } }); }); } catch { return new Response('Unavailable', { status: 404 }); }
       }
@@ -458,7 +600,10 @@ else {
     win.webContents.on('did-finish-load', rendererLoaded);
     win.on('unresponsive', rendererUnresponsive);
     win.on('responsive', () => { unresponsivePrompt?.abort(); unresponsivePrompt = null; });
+    win.webContents.on('render-process-gone',clearAuthoring);
+    win.webContents.on('did-start-navigation',(_event,_url,isInPlace,isMainFrame)=>{ if (isMainFrame && !isInPlace) clearAuthoring(); });
     win.on('close', event => {
+      clearAuthoring();
       if (readyToQuit) return;
       event.preventDefault(); if (maintenance.phase !== 'idle') return;
       if (win.webContents.isCrashed() || win.webContents.isDestroyed()) { if (quitting) void stopAndQuit(); else win.hide(); return; }
@@ -472,7 +617,7 @@ else {
       lifecycle: {
         hasActiveInterview: () => Boolean(interviews?.active()),
         enterMaintenance: async () => {
-          maintenance.beginFlush();
+          maintenance.beginFlush(); clearAuthoring();
           try {
             await new Promise<void>((resolve, reject) => { const requestId = randomUUID(); const timer = setTimeout(() => { maintenanceAck = null; reject(new Error('等待保存超时，恢复已取消。')); }, 15000); maintenanceAck = { id: requestId, resolve: () => { clearTimeout(timer); maintenanceAck = null; resolve(); }, reject: error => { clearTimeout(timer); maintenanceAck = null; reject(error); } }; win.webContents.send('app:maintenance', requestId); });
             preparations.cancel(); activeRun?.controller.abort(); runtimes.cancelAll(); sourceSession.close();
@@ -496,7 +641,7 @@ else {
       const runtime = await inspectSelectedRuntime(pool.rules.language);
       if (runtime.status !== 'ready') throw new Error('面试运行时未就绪，请先在运行环境中准备对应语言。');
       requireIdle();
-      await official.pause(); await learning.ai.stopAll(); await importer.stop(); sourceSession.close();
+      await official.pause(); clearAuthoring(); await learning.stopAi(); await importer.stop(); sourceSession.close();
     } });
     const updateMode = updateInstallMode(app.isPackaged, process.platform, process.arch, app.getPath('exe'));
     updates = new AppUpdateService({ version: app.getVersion(), platform: process.platform, arch: process.arch,
@@ -560,6 +705,8 @@ else {
         let result:RunResult;
         try { result=await runCode({language,code,mode:problem.mode,adapter:problem.adapter,cases:problem.cases,acmCompare:problem.acmCompare,runtimePath:runtime.executable,timeoutMs:10000,outputLimitBytes:1048576},{signal:controller.signal,runId,runtimeRoot:compilationRootFor(language,runtime.executable),onEvent:event=>{if(!win.isDestroyed())win.webContents.send('runner:event',event);}}); }
         catch { result=runnerFailure('运行未完成，快照已经保存。','unknown'); }
+        const original = store.getProblem(problem.id, item.problem.version)?.content;
+        if (original) result = classifyIntakeRun(original,problem.mode,!supplement,result);
         const row=store.finishRun(stored.id,{status:result.status,result:jsonValue(result),runtimeVersion:result.runtimeVersion});interviews.tick();changed();return toArchive(row);
       })().finally(()=>{release();if(activeRun?.id===runId)activeRun=null;});
       activeRun={id:runId,identity:{problemId:problemKey,language,code,scopeId:item.scopeId,version:item.problem.version},controller,promise};return promise;
@@ -711,6 +858,7 @@ else {
         } catch {
           result = runnerFailure('运行器未正常返回结果；代码快照已保存。', versionText);
         }
+        result = classifyIntakeRun(state.problem.content, format, state.spec!.expectedOutputSource === 'native-samples', result);
         if (result.status === 'environment_error') invalidateRuntimeState(language);
         const archive = toArchive(store.finishRun(stored.id, { status: result.status, result: jsonValue(result), runtimeVersion: versionText }));
         log('run.finished', { result: result.status, language, durationMs: result.durationMs }); changed(); return archive;
@@ -750,7 +898,35 @@ else {
       })().finally(() => { release(); if (token) preparations.cancel(token); if (activeRun?.id === runId) activeRun = null; });
       activeRun = { id: runId, identity: { problemId, language, code, scopeId, version: expectedVersion === undefined ? undefined : idValue(expectedVersion), optionsKey: 'self-test' }, controller, promise }; return promise;
     });
-    handle('runner:cancel', () => { activeRun?.controller.abort(); });
+    handle('stress:select-node', async () => {
+      const selected=await dialog.showOpenDialog(win,{title:'选择本机 Node 可执行文件',properties:['openFile']});
+      if (selected.canceled || !selected.filePaths[0]) return null;
+      const nodePath=selected.filePaths[0]; await probeStressNode(nodePath,AbortSignal.timeout(8000));
+      saveConfig({...config,stressNodePath:nodePath}); return nodePath;
+    });
+    handle('stress:personal-cases',(id,format)=>{assertAnswerFormat(format);return store.stressPersonalCases(idValue(id),format);});
+    handle('stress:fill-case', value=>{
+      const input=value as Partial<StressFill>;
+      const target=stressPracticeTarget(input);
+      if (typeof input.useReduced!=='boolean') throw new Error('请选择原始或已缩减的输入。');
+      return store.fillStressCase({...target,sourceRunId:idValue(input.sourceRunId),useReduced:input.useReduced});
+    });
+    handle('stress:run-case',value=>runPersonalStressCase(value));
+    handle('stress:delete-case',id=>store.deleteStressCase(idValue(id)));
+    handle('stress:state', (id, format, version) => {
+      assertAnswerFormat(format);
+      return store.getStressState(idValue(id), format, version === undefined ? undefined : idValue(version));
+    });
+    handle('stress:save-config', value => {
+      const input = value as Partial<SaveStressConfigInput> | null;
+      if (!input || typeof input.expectedRevision !== 'number' || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) throw new Error('对拍草稿修订无效。');
+      assertAnswerFormat(input.answerFormat);
+      return store.saveStressConfig({ problemId: idValue(input.problemId), answerFormat: input.answerFormat,
+        expectedRevision: input.expectedRevision, config: validateStressConfig(input.config) });
+    });
+    handle('stress:start', value => startStress(value));
+    handle('stress:stop', id => { if (activeRun?.stressLanguages && activeRun.id === idValue(id)) activeRun.controller.abort(); });
+    handle('runner:cancel', () => { if (!activeRun?.stressLanguages) activeRun?.controller.abort(); });
     handle('runtime:cancel-install', value => { preparations.cancel(); if (value === undefined) runtimes.cancelAll(); else runtimes.cancel(languageValue(value)); });
     handle('runtime:preflight', value => runtimeState(languageValue(value), true));
     handle('runtime:auto-install', value => { if (typeof value !== 'boolean') throw new Error('设置无效。'); guardEnvironmentMutation(); saveConfig({ ...config, autoInstallRuntimes: value }); });

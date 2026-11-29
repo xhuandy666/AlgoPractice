@@ -6,15 +6,18 @@ import type { Attempt } from '../storage/practice-store';
 import { RECENT_PRACTICE_EXCLUSION, type CompanyDataset, type InterviewRules, type InterviewPool, type InterviewCandidate, type InterviewScope } from '../shared/interview';
 import { normalizeCompany } from './company';
 import { isLanguage } from '../shared/languages';
+import { assertAnswerFormat } from '../shared/answer-format';
 export const SAMPLING_VERSION = 'sha256-stratified-without-replacement-v1';
 export function validateRules(value: InterviewRules): InterviewRules {
   if (!value || !['strict','coached'].includes(value.mode) || !isLanguage(value.language) || !Number.isInteger(value.durationMinutes) || value.durationMinutes < 1 || value.durationMinutes > 240 || !Number.isInteger(value.excludeRecentDays) || value.excludeRecentDays < 0 || value.excludeRecentDays > 365 || !['uniform','frequency'].includes(value.sampling) || typeof value.seed !== 'string' || !value.seed.trim() || value.seed.length > 200 || !Array.isArray(value.tags) || value.tags.length > 30 || value.tags.some(t => typeof t !== 'string' || t.length > 100) || !value.counts) throw new Error('面试配置无效。');
   const counts = { easy: value.counts.easy, medium: value.counts.medium, hard: value.counts.hard };
+  if (value.answerFormat !== undefined) assertAnswerFormat(value.answerFormat);
   if (Object.values(counts).some(n => !Number.isInteger(n) || n < 0 || n > 10) || Object.values(counts).reduce((a,b) => a+b,0) < 1 || Object.values(counts).reduce((a,b) => a+b,0) > 10) throw new Error('每场请选择 1–10 道题。');
   for (const v of [value.company, value.datasetId]) if (v !== null && (typeof v !== 'string' || !v.trim() || v.length > 1000)) throw new Error('企业或数据集配置无效。');
   const listId = value.listId ?? null; if (listId !== null && (typeof listId !== 'string' || !listId.trim() || listId.length > 1000)) throw new Error('题单范围配置无效。');
   if (value.company && !value.datasetId || value.sampling === 'frequency' && (!value.company || !value.datasetId)) throw new Error('企业筛选和频率抽样需要指定企业数据集。');
-  return { mode: value.mode, language: value.language, durationMinutes: value.durationMinutes, counts, tags: [...new Set(value.tags)].sort(), company: value.company ? normalizeCompany(value.company) : null, datasetId: value.datasetId, listId, excludeRecentDays: value.excludeRecentDays, sampling: value.sampling, seed: value.seed };
+  return { mode: value.mode, language: value.language, ...(value.answerFormat && { answerFormat: value.answerFormat }),
+    durationMinutes: value.durationMinutes, counts, tags: [...new Set(value.tags)].sort(), company: value.company ? normalizeCompany(value.company) : null, datasetId: value.datasetId, listId, excludeRecentDays: value.excludeRecentDays, sampling: value.sampling, seed: value.seed };
 }
 function difficulty(value: string): InterviewCandidate['difficulty'] | null { return ({ Easy:'easy', Medium:'medium', Hard:'hard', easy:'easy', medium:'medium', hard:'hard', 简单:'easy', 中等:'medium', 困难:'hard' } as Record<string, InterviewCandidate['difficulty']>)[value] ?? null; }
 function candidateSupport(problem: LibraryProblem | ProblemListItem, language: InterviewRules['language']) {
@@ -42,7 +45,8 @@ export function buildPool(problems: Array<LibraryProblem | ProblemListItem>, att
   const recent = new Set(attempts.filter(a => rules.excludeRecentDays > 0 && Date.parse(a.startedAt) >= Date.parse(at)-rules.excludeRecentDays*86400000).map(a => a.problemId));
   for (const problem of [...new Map(problems.map(p => [p.id,p])).values()].sort((a,b) => a.id.localeCompare(b.id,'en'))) {
     const tier = difficulty(problem.content.difficulty), support = candidateSupport(problem,rules.language), association = entries.filter(e => e.problemId === problem.id);
-    const reason = !support.canRun ? support.reason : !tier || !rules.counts[tier] ? '不符合难度配额' : rules.tags.length && !rules.tags.some(t => problem.content.tags.includes(t)) ? '不符合主题' : rules.company && !association.length ? '不属于所选企业' : recent.has(problem.id) ? RECENT_PRACTICE_EXCLUSION : null;
+    const matchesFormat = rules.answerFormat === undefined || problem.content.mode === rules.answerFormat;
+    const reason = !matchesFormat ? '不符合所选答题格式' : !support.canRun ? support.reason : !tier || !rules.counts[tier] ? '不符合难度配额' : rules.tags.length && !rules.tags.some(t => problem.content.tags.includes(t)) ? '不符合主题' : rules.company && !association.length ? '不属于所选企业' : recent.has(problem.id) ? RECENT_PRACTICE_EXCLUSION : null;
     const weight = rules.sampling === 'uniform' ? 1 : association[0]?.frequency ?? 0;
     if (reason || weight <= 0) exclusions.push({ problemId: problem.id, title: problem.content.title, reason: reason || '频率为零或未知，无抽样权重' }); else candidates.push({ problem, difficulty: tier!, weight });
   }

@@ -53,11 +53,14 @@ export function readPythonDiagnostic(value: unknown, request: Pick<RunRequest, '
   return out;
 }
 
-export const PYTHON_COMPILE_CHECK = `import sys,json,pathlib,traceback
+export const PYTHON_COMPILE_CHECK = `import sys,json,pathlib,traceback,py_compile
 source=pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')
 try:
-    compile(source,sys.argv[1],'exec')
-except SyntaxError as error:
+    if len(sys.argv)>3: py_compile.compile(sys.argv[1],cfile=sys.argv[3],doraise=True)
+    else: compile(source,sys.argv[1],'exec')
+except (SyntaxError,py_compile.PyCompileError) as failure:
+    error=failure.exc_value if isinstance(failure,py_compile.PyCompileError) else failure
+    if not isinstance(error,SyntaxError): raise
     lines=source.splitlines()
     def column(line,offset):
         if line is None or offset is None or line<1 or line>len(lines): return None
@@ -96,8 +99,11 @@ def _ap_hook(kind,value,tb):
 _ap_sys.excepthook=_ap_hook
 `;
 }
-export const PYTHON_ACM_WRAPPER = `${pythonDiagnosticPrelude('main.py', 1)}
+export function pythonAcmWrapper(prepared = false): string {
+  return `${pythonDiagnosticPrelude('main.py', 1)}
 import runpy as _ap_runpy
 _ap_sys.argv=['main.py']
-_ap_runpy.run_path('main.py',run_name='__main__')
+_ap_runpy.run_path(${prepared ? "str(_ap_pathlib.Path(__file__).with_name('main.pyc'))" : "'main.py'"},run_name='__main__')
 `;
+}
+export const PYTHON_ACM_WRAPPER = pythonAcmWrapper();

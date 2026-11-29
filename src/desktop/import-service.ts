@@ -186,6 +186,7 @@ export class ImportService {
   }
   async prepareProblem(id: string): Promise<PreparedProblemRefresh> {
     const before = this.store.getProblem(id); if (!before) throw new Error('题目尚未导入。');
+    if (before.content.source === 'custom_interview') throw new Error('请使用「编辑题面 / 样例」修订本地面经题。');
     const builtin = before.content.source === 'local' ? demoProblems.find(problem => problem.id === id) : undefined;
     if (!before.content.sourceUrl && !builtin) throw new Error('此题没有可刷新的线上来源。');
     const controller = new AbortController(); this.#fetches.add(controller);

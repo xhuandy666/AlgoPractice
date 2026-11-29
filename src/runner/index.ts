@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { runProcess } from './process.ts';
-import { compare, normalizeTyped, observedType, supportsAdapter, validateType, validateValue } from './values.ts';
+import { normalizeOutput, compare, normalizeTyped, observedType, supportsAdapter, validateType, validateValue } from './values.ts';
 import { javaDesignWrapper, javaWrapper, pythonDesignWrapper, pythonWrapper, JAVA_NODES } from './wrappers.ts';
 import { javaDiagnostics, PYTHON_ACM_WRAPPER, PYTHON_COMPILE_CHECK, readPythonDiagnostic } from './diagnostics.ts';
 import { compilerPath, defaultRuntimePath } from './runtime-paths.ts';
@@ -71,7 +71,6 @@ function validate(request: RunRequest): void {
     }
   }
 }
-const normalizeOutput = (s: string) => s.replace(/\r\n/g,'\n').replace(/[ \t]+$/gm,'').replace(/\n+$/,'');
 /** Exact run-owned directory only; Windows may briefly retain an image/AV handle after Job exit. */
 export async function cleanupRunDirectory(directory: string, platform: NodeJS.Platform = process.platform,
   remove: () => Promise<void> = () => rm(directory, { recursive: true, force: true })): Promise<void> {

@@ -47,16 +47,73 @@ export function goFunctionSource(code: string): string {
 export function goWrapper(adapter: Adapter, cases: TestCase[]): string {
   const branches = cases.map((test, index) => {
     const declarations = adapter.params.map((type, i) => `a${i} := ${literal(test.args![i], type)}`).join('\n');
-    const call = `${adapter.method}(${adapter.params.map((_, i) => `a${i}`).join(',')})`;
-    let invoke = `return ${call}`;
-    if (adapter.inPlaceArg !== undefined) {
-      const span = adapter.inPlaceRange;
-      invoke = span ? `${span.end === 'return' ? `used := ${call}` : call}\nreturn apSlice(a${adapter.inPlaceArg}, ${span.start ?? 0}, ${span.end === 'return' ? 'used' : span.end})` : `${call}\nreturn a${adapter.inPlaceArg}`;
-    }
-    return `case ${index}:\n${declarations}\n${invoke}`;
+    return `case ${index}:\n${declarations}\n${goObservation(adapter)}`;
   }).join('\n');
-  return goProgram(adapterTypes(adapter), branches,
-    `var kind interface{};if err=json.Unmarshal([]byte(${goString(JSON.stringify(observedType(adapter)))}),&kind);err!=nil {panic(err)}`, 'apEncode(apInvoke(index),kind)');
+  return goProgram(adapterTypes(adapter), {
+    invoke: indexedInvocation(branches), initialize: `${GO_CASE_INDEX}\n${goOutputKind(adapter)}`, observe: 'apEncode(apInvoke(index),kind)',
+  });
+}
+
+function goObservation(adapter: Adapter): string {
+  const call = `${adapter.method}(${adapter.params.map((_, i) => `a${i}`).join(',')})`;
+  if (adapter.inPlaceArg === undefined) return `return ${call}`;
+  const span = adapter.inPlaceRange;
+  const observed = `a${adapter.inPlaceArg}`;
+  if (!span) return `${call}\nreturn ${observed}`;
+  return `${span.end === 'return' ? `used := ${call}` : call}\nreturn apSlice(${observed}, ${span.start ?? 0}, ${span.end === 'return' ? 'used' : span.end})`;
+}
+
+const GO_CASE_INDEX = 'index,err:=strconv.Atoi(os.Args[1]);if err!=nil {panic(err)}';
+const indexedInvocation = (branches: string) => `func apInvoke(index int) interface{} {switch index {${branches}};panic(apInvalid{"Invalid test index"})}`;
+const goOutputKind = (adapter: Adapter) => `var kind interface{};if err=json.Unmarshal([]byte(${goString(JSON.stringify(observedType(adapter)))}),&kind);err!=nil {panic(err)}`;
+
+function readGoArgument(type: ValueType): string {
+  if (typeof type !== 'string') {
+    const element = 'array' in type ? type.array : type.list;
+    return `apReadCollection(input, func() ${goType(element)} { return ${readGoArgument(element)} })`;
+  }
+  return {
+    int: 'int(apReadNumber[int32](input))', int64: 'apReadNumber[int64](input)', bigint: 'apBig(apReadText(input))',
+    float: 'apReadNumber[float64](input)', boolean: 'apReadByte(input) != 0', string: 'apReadText(input)', char: 'apReadByte(input)',
+    listnode: 'apList(apReadCollection(input, func() int { return int(apReadNumber[int32](input)) }))',
+    treenode: 'apTree(apReadCollection(input, func() interface{} { if apReadByte(input) == 0 { return nil }; return int(apReadNumber[int32](input)) }))',
+  }[type];
+}
+
+export function goStressWrapper(adapter: Adapter): string {
+  const declarations = adapter.params.map((type, i) => ` a${i} := ${readGoArgument(type)}`).join('\n');
+  return goProgram(adapterTypes(adapter), {
+    imports: '; "bytes"; "encoding/binary"; "io"',
+    invoke: `func apReadNumber[T int32 | int64 | float64](input *bytes.Reader) T {
+ var value T
+ if err := binary.Read(input, binary.BigEndian, &value); err != nil { panic(err) }
+ return value
+}
+func apReadByte(input *bytes.Reader) byte {
+ value, err := input.ReadByte()
+ if err != nil { panic(err) }
+ return value
+}
+func apReadText(input *bytes.Reader) string {
+ value := make([]byte, apReadNumber[int32](input))
+ if _, err := io.ReadFull(input, value); err != nil { panic(err) }
+ return string(value)
+}
+func apReadCollection[T any](input *bytes.Reader, read func() T) []T {
+ values := make([]T, apReadNumber[int32](input))
+ for i := range values { values[i] = read() }
+ return values
+}
+func apInvoke() interface{} {
+ data, err := os.ReadFile(os.Args[1])
+ if err != nil { panic(err) }
+ input := bytes.NewReader(data)
+${declarations}
+ if input.Len() != 0 { panic("Unexpected trailing argument data") }
+ ${goObservation(adapter)}
+}`,
+    initialize: goOutputKind(adapter), observe: 'apEncode(apInvoke(),kind)',
+  });
 }
 /** Design problems: Constructor(...) builds the value (LeetCode's Go templates), then exported methods run in order. */
 export function goDesignWrapper(adapter: DesignAdapter, cases: TestCase[]): string {
@@ -69,13 +126,17 @@ export function goDesignWrapper(adapter: DesignAdapter, cases: TestCase[]): stri
     return `case ${index}:\napObject := Constructor(${constructor.args.map((value, i) => literal(value, constructor.params[i])).join(',')})\n_ = apObject\napOut := []interface{}{nil}\n${lines.join('\n')}\nreturn apOut`;
   }).join('\n');
   const kinds = Object.fromEntries(adapter.methods.filter(method => method.returns !== 'void').map(method => [method.name, method.returns]));
-  return goProgram(adapterTypes(adapter), branches, `if err=json.Unmarshal([]byte(${goString(JSON.stringify(kinds))}),&apKinds);err!=nil {panic(err)}`, 'apInvoke(index)', 'var apKinds map[string]interface{}\n');
+  return goProgram(adapterTypes(adapter), {
+    invoke: indexedInvocation(branches),
+    initialize: `${GO_CASE_INDEX}\nif err=json.Unmarshal([]byte(${goString(JSON.stringify(kinds))}),&apKinds);err!=nil {panic(err)}`,
+    observe: 'apInvoke(index)', globals: 'var apKinds map[string]interface{}\n',
+  });
 }
-function goProgram(types: Array<ValueType | 'void'>, branches: string, setup: string, observe: string, globals = ''): string {
+function goProgram(types: Array<ValueType | 'void'>, options: { invoke: string; initialize: string; observe: string; globals?: string; imports?: string }): string {
   const list = types.some(t => containsValueType(t, 'listnode'));
   const tree = types.some(t => containsValueType(t, 'treenode'));
   return `package main
-import ("encoding/json"; "fmt"; "math"; "math/big"; "os"; "reflect"; "runtime/debug"; "strconv"; "unicode/utf8")
+import ("encoding/json"; "fmt"; "math"; "math/big"; "os"; "reflect"; "runtime/debug"; "strconv"; "unicode/utf8"${options.imports ?? ''})
 type apInvalid struct { message string }; func (e apInvalid) Error() string { return e.message }
 type apLimit struct{}; func (apLimit) Error() string { return "Structured result exceeds the task output limit" }
 func apBig(value string) *big.Int { out, ok := new(big.Int).SetString(value,10); if !ok { panic(apInvalid{"Invalid big integer"}) }; return out }
@@ -97,12 +158,12 @@ func apEncode(value interface{}, kind interface{}) interface{} {
  ${tree ? 'case "treenode": n,ok:=value.(*TreeNode);if !ok {panic(apInvalid{"Expected TreeNode output"})};return apTreeJSON(n)' : ''}
  };panic(apInvalid{"Unsupported output type"})
 }
-${globals}func apInvoke(index int) interface{} {switch index {${branches}};panic(apInvalid{"Invalid test index"})}
+${options.globals ?? ''}${options.invoke}
 func main() {
  defer func(){if value:=recover();value!=nil {code:="runtime_exception";switch value.(type){case apInvalid:code="invalid_return";case apLimit:code="output_limit"};fmt.Fprintln(os.Stderr,"ALGOPRACTICE_ERROR:"+code+":"+fmt.Sprint(value));os.Stderr.Write(debug.Stack());os.Exit(1)}}()
- index,err:=strconv.Atoi(os.Args[1]);if err!=nil {panic(err)};limit,err:=strconv.Atoi(os.Args[3]);if err!=nil {panic(err)}
- ${setup}
- output,err:=json.Marshal(${observe});if err!=nil {panic(apInvalid{err.Error()})};if len(output)>limit {panic(apLimit{})};if err=os.WriteFile(os.Args[2],output,0600);err!=nil {panic(err)}
+ limit,err:=strconv.Atoi(os.Args[3]);if err!=nil {panic(err)}
+ ${options.initialize}
+ output,err:=json.Marshal(${options.observe});if err!=nil {panic(apInvalid{err.Error()})};if len(output)>limit {panic(apLimit{})};if err=os.WriteFile(os.Args[2],output,0600);err!=nil {panic(err)}
 }
 `;
 }

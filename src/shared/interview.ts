@@ -2,11 +2,12 @@ import type { Language } from '../runner/types';
 import type { LibraryProblem } from './library';
 import type { ProblemListItem } from './learning';
 import type { Attempt, Draft, StoredRun } from '../storage/practice-store';
+import type { AnswerFormat } from './answer-format';
 export interface CompanyEntry { company: string; normalizedCompany: string; problemId: string; url: string | null; sourceUrl: string | null; dataDate: string | null; window: string | null; frequency: number | null; rawFrequency: string | null; frequencyMeaning: string | null; }
 export interface CompanyDataset { id: string; name: string; fileHash: string; importedAt: string; entries: CompanyEntry[]; }
 export interface CompanyPreview { dataset: CompanyDataset; errors: string[]; duplicates: number; missingProblemIds: string[]; }
 /** `listId` limits the pool to one imported study list; null (or absent in sessions stored before it existed) means the whole library. */
-export interface InterviewRules { mode: 'strict' | 'coached'; language: Language; durationMinutes: number; counts: { easy: number; medium: number; hard: number }; tags: string[]; company: string | null; datasetId: string | null; listId?: string | null; excludeRecentDays: number; sampling: 'uniform' | 'frequency'; seed: string; }
+export interface InterviewRules { mode: 'strict' | 'coached'; language: Language; answerFormat?: AnswerFormat; durationMinutes: number; counts: { easy: number; medium: number; hard: number }; tags: string[]; company: string | null; datasetId: string | null; listId?: string | null; excludeRecentDays: number; sampling: 'uniform' | 'frequency'; seed: string; }
 /** The study list a pool was limited to. `total` counts its distinct members, `cached` those whose statement is on this machine. */
 export interface InterviewScope { listId: string; title: string; total: number; cached: number; }
 export interface InterviewCandidate { problem: LibraryProblem | ProblemListItem; difficulty: 'easy' | 'medium' | 'hard'; weight: number; }

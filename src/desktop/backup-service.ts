@@ -10,16 +10,23 @@ import type { LearningSettings } from '../shared/learning';
 import { normalizeProviderConfig } from '../ai/canonical';
 import { isDatabaseCorruption } from './startup-errors';
 import { cachedMediaType } from './media-cache';
+import { PracticeStore } from '../storage/practice-store';
+import { isUpgradeableSchema, SCHEMA_VERSION } from '../storage/schema';
+import { isProblemAssetPath, readProblemAsset, referencedProblemAssets } from './problem-assets';
+import { MAX_PROBLEM_IMAGE_BYTES } from './problem-image-format';
 
 export const BACKUP_LIMITS = { archive: 512 * 1024 * 1024, database: 256 * 1024 * 1024, attachment: MAX_ATTACHMENT_BYTES, media: 8 * 1024 * 1024, manifest: 1024 * 1024, settings: 16384, files: 5000 };
 const JOURNAL = '.restore-journal.json';
-const managedNames = ['practice.sqlite', 'practice.sqlite-wal', 'practice.sqlite-shm', 'attachments', 'media', REMINDER_SETTINGS_FILE, AI_PROVIDER_SETTINGS_FILE] as const;
+const managedNames = ['practice.sqlite', 'practice.sqlite-wal', 'practice.sqlite-shm', 'attachments', 'media', REMINDER_SETTINGS_FILE, AI_PROVIDER_SETTINGS_FILE, 'assets'] as const;
+const directories = new Set(['attachments', 'media', 'assets']);
 const idPattern = /^[a-f0-9-]{36}$/;
 const exists = async (file: string) => { try { await lstat(file); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; } };
 async function atomicJson(file: string, value: unknown) {
   const temporary = `${file}.${randomUUID()}.partial`, handle = await open(temporary, 'wx', 0o600);
-  try { await handle.writeFile(JSON.stringify(value, null, 2)); await handle.sync(); } finally { await handle.close(); }
-  try { await rename(temporary, file); } finally { await unlink(temporary).catch(() => {}); }
+  try {
+    try { await handle.writeFile(JSON.stringify(value, null, 2)); await handle.sync(); } finally { await handle.close(); }
+    await rename(temporary, file);
+  } finally { await unlink(temporary).catch(() => {}); }
 }
 function learningSettings(value: unknown): LearningSettings {
   const v = value as LearningSettings;
@@ -41,6 +48,7 @@ function pathLimit(path: string): number {
   if (path === 'settings.json') return BACKUP_LIMITS.settings;
   if (/^attachments\/[a-f0-9]{64}$/.test(path)) return BACKUP_LIMITS.attachment;
   if (/^media\/[a-f0-9]{64}$/.test(path)) return BACKUP_LIMITS.media;
+  if (isProblemAssetPath(path)) return MAX_PROBLEM_IMAGE_BYTES;
   throw new Error(`备份包含不允许的文件路径：${path.slice(0, 200)}`);
 }
 function validateManifest(value: unknown): BackupManifest {
@@ -72,7 +80,13 @@ async function fileHash(file: string, maximum: number): Promise<{ size: number; 
   } finally { await handle.close(); }
 }
 function tarHeader(name: string, size: number): Buffer {
-  const h = Buffer.alloc(512); h.write(name, 0, 100, 'ascii');
+  const h = Buffer.alloc(512);
+  if (name.length <= 100) h.write(name, 0, 100, 'ascii');
+  else {
+    const split = name.lastIndexOf('/'), prefix = name.slice(0, split), leaf = name.slice(split + 1);
+    if (split < 1 || prefix.length > 155 || leaf.length > 100) throw new Error('备份文件路径超出 TAR 长度限制。');
+    h.write(prefix, 345, 155, 'ascii'); h.write(leaf, 0, 100, 'ascii');
+  }
   const octal = (value: number, start: number, length: number) => h.write(value.toString(8).padStart(length - 1, '0') + '\0', start, length, 'ascii');
   octal(0o600, 100, 8); octal(0, 108, 8); octal(0, 116, 8); octal(size, 124, 12); octal(0, 136, 12);
   h.fill(32, 148, 156); h[156] = 48; h.write('ustar\0', 257, 6, 'ascii'); h.write('00', 263, 2, 'ascii');
@@ -126,8 +140,14 @@ async function extractValidated(archive: string, directory: string): Promise<Bac
       const numeric = (start: number, length: number) => { const text = header.toString('ascii', start, start + length).replace(/\0.*$/, '').trim(); if (!/^[0-7]+$/.test(text)) throw new Error('备份 TAR 数字字段无效。'); return parseInt(text, 8); };
       const expectedChecksum = numeric(148, 8), checksumHeader = Buffer.from(header); checksumHeader.fill(32, 148, 156);
       if (checksumHeader.reduce((sum, byte) => sum + byte, 0) !== expectedChecksum || header.toString('ascii', 257, 263) !== 'ustar\0' || header.toString('ascii', 263, 265) !== '00'
-        || ![0, 48].includes(header[156]) || !header.subarray(157, 257).every(byte => byte === 0) || !header.subarray(345, 500).every(byte => byte === 0)) throw new Error('备份只支持普通文件，不接受链接、扩展头或损坏的 TAR 头。');
-      const name = header.toString('utf8', 0, 100).replace(/\0.*$/, ''), size = numeric(124, 12);
+        || ![0, 48].includes(header[156]) || !header.subarray(157, 257).every(byte => byte === 0)) throw new Error('备份只支持普通文件，不接受链接、扩展头或损坏的 TAR 头。');
+      const tarString = (start: number, end: number) => {
+        const field = header.subarray(start, end), terminator = field.indexOf(0);
+        if (terminator !== -1 && !field.subarray(terminator).every(byte => byte === 0)) throw new Error('备份 TAR 路径字段无效。');
+        return field.subarray(0, terminator === -1 ? field.length : terminator).toString('utf8');
+      };
+      const leaf = tarString(0, 100), prefix = tarString(345, 500), name = prefix ? `${prefix}/${leaf}` : leaf, size = numeric(124, 12);
+      if (prefix && (leaf.includes('/') || !isProblemAssetPath(name))) throw new Error('备份 TAR 路径字段无效。');
       if (!Number.isSafeInteger(size) || size < 1 || position + size > info.size) throw new Error('备份文件长度无效。');
       if (!manifest) {
         if (name !== 'manifest.json' || size > BACKUP_LIMITS.manifest) throw new Error('备份首项必须是有限大小的 manifest.json。');
@@ -154,7 +174,8 @@ async function journalFor(directory: string): Promise<RestoreJournal | null> {
   const file = join(directory, JOURNAL); if (!(await exists(file))) return null;
   const j = JSON.parse((await readRegularFile(file, 16384)).toString('utf8')) as RestoreJournal;
   if (!j || j.version !== 1 || !idPattern.test(j.id) || !['swapping', 'committed'].includes(j.phase) || !Array.isArray(j.entries)
-    || ![managedNames.length, managedNames.length - 1].includes(j.entries.length) || j.entries.some((entry, index) => entry.name !== managedNames[index] || typeof entry.hadOriginal !== 'boolean')) throw new Error('恢复日志损坏，已保留当前数据与回退文件。');
+    || ![managedNames.length, managedNames.length - 1, managedNames.length - 2].includes(j.entries.length)
+    || j.entries.some((entry, index) => entry.name !== managedNames[index] || typeof entry.hadOriginal !== 'boolean')) throw new Error('恢复日志损坏，已保留当前数据与回退文件。');
   const operation = await lstat(join(directory, `.restore-${j.id}`)); if (!operation.isDirectory() || operation.isSymbolicLink()) throw new Error('恢复暂存目录无效。'); return j;
 }
 async function rollback(directory: string, journal: RestoreJournal): Promise<void> {
@@ -216,6 +237,10 @@ export class BackupService {
       if (contentHash(bytes) !== hash) throw new Error('题面媒体校验失败。');
       validateAttachment(bytes, `media.${cachedMediaType(bytes).extension}`); referenced.add(path);
     }
+    for (const [path, image] of referencedProblemAssets(snapshot)) {
+      await readProblemAsset(directory, path, image);
+      referenced.add(path);
+    }
     if (files.length !== referenced.size || files.some(file => !referenced.has(file.path))) throw new Error('备份文件集合与数据库快照引用不一致。');
   }
   async inspect(file: string): Promise<BackupSummary> {
@@ -242,8 +267,13 @@ export class BackupService {
       const paths = new Set(['database.sqlite', 'settings.json']);
       for (const attachment of snapshot.attachments) { if (!CONTENT_HASH.test(attachment.hash)) throw new Error('附件引用无效。'); paths.add(`attachments/${attachment.hash}`); }
       for (const hash of snapshot.mediaHashes) { if (!CONTENT_HASH.test(hash)) throw new Error('题面媒体引用无效。'); paths.add(`media/${hash}`); }
+      for (const path of referencedProblemAssets(snapshot).keys()) paths.add(path);
       if (paths.size > BACKUP_LIMITS.files) throw new Error('备份文件数超过 5000。');
-      for (const path of paths) if (path.includes('/')) { const bytes = await readRegularFile(join(this.directory, path), pathLimit(path)); await mkdir(dirname(join(staging, path)), { recursive: true }); await writeFile(join(staging, path), bytes, { mode: 0o600 }); }
+      for (const path of paths) if (path.includes('/')) {
+        const bytes = isProblemAssetPath(path) ? await readProblemAsset(this.directory, path) : await readRegularFile(join(this.directory, path), pathLimit(path));
+        await mkdir(dirname(join(staging, path)), { recursive: true });
+        await writeFile(join(staging, path), bytes, { mode: 0o600 });
+      }
       const files: BackupFile[] = [];
       for (const path of [...paths].sort()) files.push({ path, ...await fileHash(join(staging, path), pathLimit(path)) });
       await this.#verifyReferences(staging, snapshot, files);
@@ -337,6 +367,14 @@ export class BackupService {
       let entered = false, closed = false, committed = false, safeToUnlock = true; let journal: RestoreJournal | undefined; let operation: string | undefined; let kept: string | undefined;
       try {
         if (expected && (validated.manifest.id !== expected.id || validated.manifest.dataFingerprint !== expected.dataFingerprint)) throw new Error('备份文件在预览后已变化，请重新预览。');
+        if (isUpgradeableSchema(validated.manifest.databaseVersion)) {
+          const snapshotPath = join(validated.staging, 'database.sqlite');
+          try { PracticeStore.migrateBackupSnapshot(snapshotPath); }
+          catch (error) { if (isDatabaseCorruption(error)) throw new Error('备份中的数据库迁移未通过完整性检查。'); throw error; }
+          const snapshot = await this.#inspectPackaged(snapshotPath);
+          if (snapshot.schemaVersion !== SCHEMA_VERSION) throw new Error('备份数据库迁移未完成。');
+          await this.#verifyReferences(validated.staging, snapshot, validated.manifest.files);
+        }
         await this.options.lifecycle.enterMaintenance(); entered = true;
         if (this.options.lifecycle.hasActiveInterview()) throw new Error('活动面试未结束，不能恢复备份。');
         const preRestoreBackup = damaged ? undefined : (await this.#create('before-restore'))!;
@@ -350,15 +388,16 @@ export class BackupService {
           await writeFile(join(prepared, REMINDER_SETTINGS_FILE), JSON.stringify(validated.settings.reminders), { mode: 0o600 });
           await writeFile(join(prepared, AI_PROVIDER_SETTINGS_FILE), JSON.stringify(validated.settings.aiProvider), { mode: 0o600 });
         }
-        await mkdir(join(prepared, 'attachments'), { recursive: true }); await mkdir(join(prepared, 'media'), { recursive: true });
+        for (const folder of directories) await mkdir(join(prepared, folder), { recursive: true });
         if (damaged) await this.#keepContentFiles(prepared);
         const entries: RestoreJournal['entries'] = [];
         for (const name of managedNames) {
           const current = join(this.directory, name), hadOriginal = await exists(current);
-          if (hadOriginal) { const info = await lstat(current); if (info.isSymbolicLink() || (['attachments', 'media'].includes(name) ? !info.isDirectory() : !info.isFile())) throw new Error('当前数据路径类型无效，已停止恢复。'); }
+          if (hadOriginal) { const info = await lstat(current); if (info.isSymbolicLink() || (directories.has(name) ? !info.isDirectory() : !info.isFile())) throw new Error('当前数据路径类型无效，已停止恢复。'); }
           entries.push({ name, hadOriginal });
         }
-        journal = { version: 1, id, phase: 'swapping', entries }; await atomicJson(join(this.directory, JOURNAL), journal);
+        const swap: RestoreJournal = { version: 1, id, phase: 'swapping', entries };
+        await atomicJson(join(this.directory, JOURNAL), swap); journal = swap;
         for (const entry of entries) {
           if (entry.hadOriginal) await rename(join(this.directory, entry.name), join(operation, 'original', entry.name));
           if (await exists(join(prepared, entry.name))) await rename(join(prepared, entry.name), join(this.directory, entry.name));
@@ -404,6 +443,7 @@ export class BackupService {
         const handle = await open(target, 'r+');
         try { if ((await handle.stat()).size !== info.size) throw new Error('损坏的数据库未能完整保留，已停止恢复。'); await handle.sync(); } finally { await handle.close(); }
       }
+      await this.#copyImageTree(kept);
       return kept;
     } catch (error) { await rm(kept, { recursive: true, force: true }).catch(() => {}); throw error; }
   }
@@ -415,7 +455,7 @@ export class BackupService {
       await copyFile(current, join(prepared, name), constants.COPYFILE_EXCL);
     }
   }
-  /** Attachments and media are content-addressed: every current file stays, next to the backup's. */
+  /** Content-addressed files from the damaged library stay beside those from the backup. */
   async #keepContentFiles(prepared: string) {
     for (const folder of ['attachments', 'media']) {
       const current = join(this.directory, folder); if (!(await exists(current))) continue;
@@ -424,6 +464,27 @@ export class BackupService {
         const source = join(current, name), target = join(prepared, folder, name);
         if (!(await lstat(source)).isFile() || await exists(target)) continue;
         try { await link(source, target); } catch { await copyFile(source, target, constants.COPYFILE_EXCL); }
+      }
+    }
+    await this.#copyImageTree(prepared);
+  }
+  async #copyImageTree(destination: string) {
+    const assets = join(this.directory, 'assets');
+    if (!(await exists(assets))) return;
+    if (!(await lstat(assets)).isDirectory()) throw new Error('当前数据路径类型无效，已停止恢复。');
+    for (const category of ['problems', 'drafts']) {
+      const root = join(assets, category);
+      if (!(await exists(root))) continue;
+      if (!(await lstat(root)).isDirectory()) throw new Error('当前数据路径类型无效，已停止恢复。');
+      for (const group of await readdir(root, { withFileTypes: true })) {
+        if (!group.isDirectory()) continue;
+        for (const file of await readdir(join(root, group.name), { withFileTypes: true })) {
+          const path = `assets/${category}/${group.name}/${file.name}`, target = join(destination, path);
+          if (!file.isFile() || !isProblemAssetPath(path) || await exists(target)) continue;
+          await mkdir(dirname(target), { recursive: true });
+          const source = join(this.directory, path);
+          try { await link(source, target); } catch { await copyFile(source, target, constants.COPYFILE_EXCL); }
+        }
       }
     }
   }

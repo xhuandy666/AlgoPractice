@@ -9,8 +9,11 @@ class TreeNode:
     def __init__(self, val=0, left=None, right=None): self.val, self.left, self.right = val, left, right
 `;
 /** Everything up to loading the user's code: value codecs, node types and diagnostics. */
-function pythonPrelude(adapter: ProblemAdapter, cases: TestCase[]): string {
+function pythonPrelude(adapter: ProblemAdapter, cases?: TestCase[]): string {
   const metadata = Buffer.from(JSON.stringify({ adapter, cases })).toString('base64');
+  const source = cases
+    ? "_ap_source = pathlib.Path('solution.py')\ncode = compile(_ap_source.read_text(encoding='utf-8'), str(_ap_source), 'exec')"
+    : "from importlib.machinery import SourcelessFileLoader as _ap_loader\n_ap_compiled = pathlib.Path(__file__).with_name('solution.pyc')\ncode = _ap_loader('solution', str(_ap_compiled)).get_code('solution')";
   return `${pythonDiagnosticPrelude('solution.py', 4)}
 import sys, json, base64, pathlib, math, collections, typing, runpy
 ${PYTHON_NODES}
@@ -58,8 +61,8 @@ def encode(value, kind):
         return result
     return value
 scope = {'ListNode': ListNode, 'TreeNode': TreeNode, **vars(typing)}
-code = pathlib.Path('solution.py').read_text(encoding='utf-8')
-exec(compile(code, 'solution.py', 'exec'), scope)
+${source}
+exec(code, scope)
 `;
 }
 /** Encodes the observation (inside the error mapping) and writes it within the output budget. */
@@ -69,9 +72,45 @@ if len(encoded.encode('utf-8')) > int(sys.argv[3]): raise _APOutputLimitError('S
 pathlib.Path(sys.argv[2]).write_text(encoded, encoding='utf-8')
 `;
 export function pythonWrapper(adapter: Adapter, cases: TestCase[]): string {
-  return `${pythonPrelude(adapter, cases)}adapter = meta['adapter']; case = meta['cases'][int(sys.argv[1])]
-args = [decode(v, t) for v, t in zip(case['args'], adapter['params'])]
-result = getattr(scope['Solution'](), adapter['method'])(*args)
+  return pythonFunctionWrapper(adapter, cases);
+}
+
+export function pythonStressWrapper(adapter: Adapter): string {
+  return pythonFunctionWrapper(adapter);
+}
+
+const PYTHON_DYNAMIC_ARGS = `import struct as _ap_struct
+if hasattr(sys, 'set_int_max_str_digits'): sys.set_int_max_str_digits(0)
+def _ap_read_arg(file, kind):
+    def number(fmt):
+        byte_count = _ap_struct.calcsize(fmt)
+        return _ap_struct.unpack(fmt, file.read(byte_count))[0]
+    if isinstance(kind, dict):
+        element_kind = next(iter(kind.values()))
+        return [_ap_read_arg(file, element_kind) for _ in range(number('>I'))]
+    if kind in ('int', 'int64', 'float', 'boolean', 'char'):
+        value = number({'int': '>i', 'int64': '>q', 'float': '>d', 'boolean': '>?', 'char': '>B'}[kind])
+        return chr(value) if kind == 'char' else value
+    if kind in ('string', 'bigint'):
+        value = file.read(number('>I')).decode('utf-8')
+        return int(value) if kind == 'bigint' else value
+    size = number('>I')
+    if kind == 'listnode': return decode([number('>i') for _ in range(size)], kind)
+    if kind == 'treenode': return decode([number('>i') if number('>?') else None for _ in range(size)], kind)
+    raise ValueError('Unsupported argument type')
+with pathlib.Path(sys.argv[1]).open('rb') as _ap_file:
+    args = [_ap_read_arg(_ap_file, kind) for kind in adapter['params']]
+`;
+
+function pythonFunctionWrapper(adapter: Adapter, cases?: TestCase[]): string {
+  const input = cases ? "args = [decode(v, t) for v, t in zip(meta['cases'][int(sys.argv[1])]['args'], adapter['params'])]\n" : PYTHON_DYNAMIC_ARGS;
+  const invoke = cases ? "result = getattr(scope['Solution'](), adapter['method'])(*args)" : `solution = scope.get('Solution')
+if not callable(solution): raise _APInvalidReturnError('Expected a Solution class')
+method = getattr(solution(), adapter['method'], None)
+if not callable(method): raise _APInvalidReturnError('Expected a callable Solution.' + adapter['method'])
+result = method(*args)`;
+  return `${pythonPrelude(adapter, cases)}adapter = meta['adapter']
+${input}${invoke}
 if 'inPlaceArg' in adapter:
     kind = adapter['params'][adapter['inPlaceArg']]; observed = args[adapter['inPlaceArg']]
     if 'inPlaceRange' in adapter:
@@ -124,19 +163,76 @@ function literal(value: WireValue, type: ValueType): string {
 export function javaWrapper(adapter: Adapter, cases: TestCase[]): string {
   const branches = cases.map((test, index) => {
     const declarations = adapter.params.map((type, i) => `${javaType(type)} a${i} = ${literal(test.args![i], type)};`).join('\n');
-    const call = `new Solution().${adapter.method}(${adapter.params.map((_,i) => `a${i}`).join(',')})`;
-    const span=adapter.inPlaceRange;
-    const observe=adapter.inPlaceArg===undefined?`return ${call};`:span?
-      `${span.end==='return'?`int used=${call};`:`${call};`} return slice(a${adapter.inPlaceArg},${span.start??0},${span.end==='return'?'used':span.end});`:
-      `${call}; return a${adapter.inPlaceArg};`;
-    return `case ${index}: { ${declarations}\n${observe} }`;
+    return `case ${index}: { ${declarations}\n${javaObservation(adapter)} }`;
   }).join('\n');
+  return javaMain(`  @SuppressWarnings({"unchecked","rawtypes"}) static Object invoke(int index) throws Exception { switch(index) { ${branches} default: throw new IllegalArgumentException("Invalid test index"); } }\n`, javaFunctionOutput(adapter));
+}
+
+function javaObservation(adapter: Adapter): string {
+  const call = `new Solution().${adapter.method}(${adapter.params.map((_, i) => `a${i}`).join(',')})`;
+  if (adapter.inPlaceArg === undefined) return `return ${call};`;
+  const span = adapter.inPlaceRange;
+  const observed = `a${adapter.inPlaceArg}`;
+  if (!span) return `${call}; return ${observed};`;
+  return `${span.end === 'return' ? `int used=${call};` : `${call};`} return slice(${observed},${span.start ?? 0},${span.end === 'return' ? 'used' : span.end});`;
+}
+
+function javaFunctionOutput(adapter: Adapter): string {
   const observed = adapter.inPlaceArg === undefined ? adapter.returns : adapter.params[adapter.inPlaceArg];
-  return javaMain(`  @SuppressWarnings({"unchecked","rawtypes"}) static Object invoke(int index) throws Exception { switch(index) { ${branches} default: throw new IllegalArgumentException("Invalid test index"); } }\n`,
-    observed === 'listnode' || observed === 'treenode' ? 'result==null ? "[]" : json(result)' : 'json(result)');
+  return observed === 'listnode' || observed === 'treenode' ? 'result==null ? "[]" : json(result)' : 'json(result)';
+}
+
+export function javaStressWrapper(adapter: Adapter): string {
+  const readers: string[] = [];
+  function read(type: ValueType): string {
+    if (typeof type === 'string') return {
+      int: 'input.readInt()', int64: 'input.readLong()', bigint: 'new java.math.BigInteger(text(input))',
+      float: 'input.readDouble()', boolean: 'input.readBoolean()', string: 'text(input)', char: '(char)input.readUnsignedByte()',
+      listnode: 'readList(input)', treenode: 'readTree(input)',
+    }[type];
+    const array = 'array' in type;
+    const element = array ? type.array : type.list;
+    const item = read(element);
+    const name = `readCollection${readers.length}`;
+    const result = javaType(type);
+    const allocate = array
+      ? `(${result})java.lang.reflect.Array.newInstance(${javaErasedType(element)}.class, size)`
+      : 'new ArrayList<>(size)';
+    const append = array ? `values[i] = ${item};` : `values.add(${item});`;
+    readers.push(`  @SuppressWarnings({"unchecked","rawtypes"}) static ${result} ${name}(java.io.DataInputStream input) throws Exception {
+    int size = input.readInt();
+    ${result} values = ${allocate};
+    for (int i = 0; i < size; i++) ${append}
+    return values;
+  }\n`);
+    return `${name}(input)`;
+  }
+  const declarations = adapter.params.map((type, i) => `      ${javaType(type)} a${i} = ${read(type)};`).join('\n');
+  return javaMain(`  static String text(java.io.DataInputStream input) throws Exception {
+    byte[] bytes = new byte[input.readInt()];
+    input.readFully(bytes);
+    return new String(bytes, StandardCharsets.UTF_8);
+  }
+  static ListNode readList(java.io.DataInputStream input) throws Exception {
+    int[] values = new int[input.readInt()];
+    for (int i = 0; i < values.length; i++) values[i] = input.readInt();
+    return list(values);
+  }
+  static TreeNode readTree(java.io.DataInputStream input) throws Exception {
+    Integer[] values = new Integer[input.readInt()];
+    for (int i = 0; i < values.length; i++) if (input.readBoolean()) values[i] = input.readInt();
+    return tree(values);
+  }
+${readers.join('')}  static Object invoke(String file) throws Exception {
+    try (var input = new java.io.DataInputStream(new java.io.BufferedInputStream(Files.newInputStream(Path.of(file))))) {
+${declarations}
+      ${javaObservation(adapter)}
+    }
+  }
+`, javaFunctionOutput(adapter), 'args[0]');
 }
 /** The Main class shared by function and design drivers: value helpers, JSON encoding and the result-file protocol. */
-function javaMain(invoke: string, output: string): string {
+function javaMain(invoke: string, output: string, input = 'Integer.parseInt(args[0])'): string {
   return `import java.util.*;
 import java.nio.file.*;
 import java.nio.charset.StandardCharsets;
@@ -177,7 +273,7 @@ ${invoke}  static Object slice(Object value,int start,int end){
     return "["+String.join(",",parts)+"]";
   }
   public static void main(String[] args) throws Exception {
-    Object result=invoke(Integer.parseInt(args[0]));
+    Object result=invoke(${input});
     String output=${output};
     byte[] data=output.getBytes(StandardCharsets.UTF_8);
     if(data.length>Integer.parseInt(args[2]))throw new RunnerOutputLimitException("Structured result exceeds output limit");

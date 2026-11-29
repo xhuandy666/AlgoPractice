@@ -30,7 +30,7 @@ export function validateType(type: ValueType, depth = 0): void {
   if (!type || typeof type !== 'object' || Object.keys(type).length !== 1) throw new Error('Invalid value type');
   if ('array' in type) validateType(type.array, depth + 1); else if ('list' in type) validateType(type.list, depth + 1); else throw new Error('Unsupported collection type');
 }
-export function validateValue(value: WireValue, type: ValueType): void {
+export function validateValue(value: unknown, type: ValueType): asserts value is WireValue {
   if (typeof type !== 'string') { if (!Array.isArray(value)) throw new Error('Expected array/list'); for (const v of value) validateValue(v, 'array' in type ? type.array : type.list); return; }
   if (type === 'int64' || type === 'bigint') {
     if (typeof value !== 'string' || !/^-?(0|[1-9]\d*)$/.test(value)) throw new Error(`${type} must use a decimal string, not JS Number`);
@@ -71,3 +71,6 @@ export function compare(actual: WireValue, expected: WireValue, rule: Adapter['c
   if (Array.isArray(actual) && Array.isArray(expected)) return actual.length === expected.length && actual.every((a,i) => compare(a, expected[i], rule));
   return typeof actual === 'number' && typeof expected === 'number' && Number.isFinite(actual) && Number.isFinite(expected) && Math.abs(actual - expected) <= Math.max(abs, rel * Math.max(Math.abs(actual), Math.abs(expected)));
 }
+
+/** ACM comparison preserves internal spacing while ignoring trailing line whitespace in normalized mode. */
+export const normalizeOutput = (s: string) => s.replace(/\r\n/g,'\n').replace(/[ \t]+$/gm,'').replace(/\n+$/,'');

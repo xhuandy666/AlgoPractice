@@ -76,7 +76,7 @@ function Starter({ profile, library, onBrowse, onNavigate, onOpenSample }: { pro
   // Built-in samples are ready on first launch, so the first step is to run one; importing a list comes after the first win.
   const steps = [
     { done: progress.ran, title: '运行一次代码', detail: sample ? `自带样例「${sample.content.title}」已就绪，打开后按 ${shortcut('Enter')}` : `在练习工作台按 ${shortcut('Enter')}`, action: sample ? `试做「${sample.content.title}」` : '打开题库', go: openSample },
-    { done: progress.solved, title: '解出第一道题', detail: '题目自带的用例全部通过或力扣官方 AC，解锁成就「初露锋芒」', action: sample ? '继续做样例' : '开始练习', go: openSample },
+    { done: progress.solved, title: '解出第一道题', detail: '通过题目样例、手动确认面经题已解出或获得力扣官方 AC，解锁成就「初露锋芒」', action: sample ? '继续做样例' : '开始练习', go: openSample },
     { done: progress.imported, title: '导入自己的题单', detail: '一键导入 Hot100，或粘贴力扣题单链接', action: '导入题单', go: () => onNavigate?.('sources') },
   ];
   return <section className="starter-card dash-card" aria-label="新手任务">
@@ -209,7 +209,7 @@ export function TodayPage({ api, library, libraryReady = true, profile = null, l
           </div> : <button className="button primary browse-practice" onClick={onBrowse}>开始练习<Icon name="arrow" size={20} /></button>}
         </section>
         <section className="quest-board dash-card" aria-label="学习进度">
-          <div className="dash-card-heading"><div><p className="dash-eyebrow">每日任务</p><div className="heading-with-help"><h2>今日进度</h2><HelpHint label="完成题数说明">解出即计入（题目自带的用例全部通过，或力扣官方 AC）。本地无法判定对错的题，最终代码运行或提交后结束练习方可计入；最后一次运行或官方提交未通过、或最终代码未运行即结束的，不计入。同一道题当天只计一次。专注时长与经验任务仅作展示，不额外加分。</HelpHint></div></div><button className="text-button" aria-expanded={goalOpen} disabled={!api || !dashboard || busy || frozen} onClick={() => { setGoal(String(target)); setGoalOpen(!goalOpen); }}>调整目标</button></div>
+          <div className="dash-card-heading"><div><p className="dash-eyebrow">每日任务</p><div className="heading-with-help"><h2>今日进度</h2><HelpHint label="完成题数说明">通过题目样例、手动确认面经题已解出或获得力扣官方 AC，均计入已解出。对于其他本地无法判定的题，最终代码正常运行或提交后结束练习方可计入。同一道题当天只计一次。专注时长与经验任务仅作展示，不额外加分。</HelpHint></div></div><button className="text-button" aria-expanded={goalOpen} disabled={!api || !dashboard || busy || frozen} onClick={() => { setGoal(String(target)); setGoalOpen(!goalOpen); }}>调整目标</button></div>
           <ol className="quest-list">
             <Quest icon="target" tone="green" title={`完成 ${target} 道题`} value={day.completedProblems} max={target} caption="">
               {goalOpen ? <form className="goal-form" onSubmit={event => { event.preventDefault(); void saveGoal(); }}><label>每天完成<input aria-label="每日练习目标" type="number" min="1" max="1000" value={goal} disabled={busy || frozen} onChange={event => setGoal(event.target.value)} autoFocus />题</label><div className="compact-actions"><button className="button primary" disabled={busy || frozen}>保存</button><button type="button" className="text-button" disabled={busy} onClick={() => setGoalOpen(false)}>取消</button></div></form>

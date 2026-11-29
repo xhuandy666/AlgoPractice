@@ -1,6 +1,6 @@
 /** Channels that save what the user typed. They stay open while the app quits and while a restore flushes drafts;
  * keep this one list, so a new save channel cannot be refused in one of those paths and lose input. */
-export const SAVE_CHANNELS: readonly string[] = ['draft:save', 'note:save', 'interview:save', 'submission:save-remark', 'problem-review:save-draft', 'problem-review:draft', 'problem-review:request', 'problem-review:time'];
+export const SAVE_CHANNELS: readonly string[] = ['intake:save', 'stress:save-config', 'draft:save', 'note:save', 'interview:save', 'submission:save-remark', 'problem-review:save-draft', 'problem-review:draft', 'problem-review:request', 'problem-review:time'];
 /** Coordinates live IPC with database replacement; accepted operations settle before handles close. */
 export class MaintenanceGate {
   #phase: 'idle' | 'flush' | 'locked' = 'idle';

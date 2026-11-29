@@ -1,0 +1,139 @@
+.stress-panel {
+  display: grid;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.stress-main-actions, .stress-replay-actions, .stress-background, .stress-unavailable {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-xs) var(--space-sm);
+}
+
+.stress-main-actions { position: sticky; top: 0; z-index: 1; padding-block: var(--space-2xs); background: var(--color-surface); }
+
+.stress-main-actions > span, .stress-note, .stress-editor-heading > span,
+.stress-terminal > span, .stress-counterexample header span, .stress-observation-note {
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.stress-panel button, .stress-background button, .stress-unavailable button {
+  min-height: 34px;
+  font-size: var(--text-xs);
+}
+
+.stress-stop { color: var(--color-error-deep); }
+.stress-save-state { margin-inline-start: auto; }
+.stress-background { padding: var(--space-xs) var(--space-md); }
+.stress-background, .stress-unavailable { font-size: var(--text-xs); }
+.stress-background span, .stress-unavailable p { overflow-wrap: anywhere; }
+
+.stress-progress, .stress-terminal {
+  display: grid;
+  gap: var(--space-2xs);
+  border-radius: var(--radius-sm);
+  padding: var(--space-xs) var(--space-sm);
+  background: var(--color-blue-soft);
+  color: var(--color-blue-deep);
+}
+
+.stress-progress > div, .stress-counterexample header, .stress-editor-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2xs) var(--space-xs);
+}
+
+.stress-progress span { font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.stress-progress progress { width: 100%; height: 8px; accent-color: var(--color-blue-deep); }
+.stress-terminal { overflow-wrap: anywhere; }
+.stress-terminal[data-status='consistent'] { background: var(--color-success-soft); color: var(--color-success); }
+.stress-terminal[data-status='counterexample'], .stress-terminal[data-status='failed'] { background: var(--color-error-soft); color: var(--color-error-deep); }
+.stress-terminal[data-status='cancelled'] { background: var(--color-paper-2); color: var(--color-ink); }
+.stress-stale { color: var(--color-warning); font-size: var(--text-xs); }
+.stress-current-snapshot, .stress-counterexample { display: grid; gap: var(--space-xs); }
+.stress-current-snapshot:empty { display: none; }
+
+.stress-counterexample, .stress-template, .stress-editor {
+  border: var(--rule-thin) solid var(--color-rule);
+  border-radius: var(--radius-sm);
+  min-width: 0;
+}
+
+.stress-counterexample, .stress-template { padding: var(--space-sm); }
+.stress-counterexample-values, .stress-editors, .stress-settings { display: grid; gap: var(--space-xs); }
+.stress-counterexample-values { grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr)); }
+.stress-editors { grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); }
+.stress-settings { grid-template-columns: repeat(auto-fit, minmax(min(100%, 103px), 1fr)); }
+.stress-counterexample-values > div { min-width: 0; }
+.stress-counterexample-values h4 { margin: 0 0 var(--space-2xs); font-size: var(--text-xs); font-weight: 600; }
+
+.stress-panel pre, .stress-fill-dialog pre, .stress-personal pre {
+  min-width: 0;
+  max-height: 280px;
+  overflow: auto;
+  margin: 0;
+  padding: var(--space-xs);
+  border-radius: var(--radius-sm);
+  background: var(--color-paper-2);
+  font-size: var(--text-xs);
+}
+
+.stress-panel details summary { color: var(--color-ink-2); font-size: var(--text-xs); cursor: pointer; }
+.stress-template > summary > span { margin-inline-start: var(--space-xs); color: var(--color-muted); }
+.stress-template > p { margin-block: var(--space-xs); }
+.stress-settings label { display: grid; gap: var(--space-2xs); align-content: start; min-width: 0; font-size: var(--text-xs); }
+.stress-settings label > small { color: var(--color-error-deep); overflow-wrap: anywhere; }
+.stress-settings :is(input, select), .stress-editor-heading select { min-height: 32px; padding: var(--space-2xs) var(--space-xs); font-size: var(--text-xs); }
+.stress-settings :is(input, select) { width: 100%; }
+.stress-settings { min-width: 0; padding: 0; margin: var(--space-xs) 0; border: 0; }
+.stress-settings .stress-checkbox { display: flex; align-items: center; align-self: end; min-height: 32px; }
+.stress-settings .stress-checkbox input { width: auto; min-height: 0; accent-color: var(--color-accent); }
+.stress-settings input[aria-invalid='true'] { border-color: var(--color-error); }
+.stress-template:has([aria-invalid='true']) > summary { color: var(--color-error-deep); }
+.stress-template-preview { margin-block: var(--space-xs); }
+.stress-template-preview h4, .stress-history-preview h4 { margin: 0 0 var(--space-2xs); font-size: var(--text-xs); }
+.stress-script { display: grid; min-width: 0; gap: var(--space-xs); margin-block: var(--space-xs); }
+.stress-node { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-xs); }
+.stress-node output { font-size: var(--text-xs); color: var(--color-muted); overflow-wrap: anywhere; }
+.stress-comparison:empty { display: none; }
+
+.stress-editor { overflow: hidden; }
+.stress-editor-heading { min-height: 48px; padding: var(--space-xs); align-items: center; border-bottom: var(--rule-thin) solid var(--color-rule); }
+.stress-editor .editor-host { height: 188px; min-height: 0; }
+.stress-snapshot-meta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-2xs) var(--space-xs); font-size: var(--text-xs); }
+.stress-snapshot-meta dt { color: var(--color-muted); }
+.stress-snapshot-meta dd { margin: 0; overflow-wrap: anywhere; }
+.stress-snapshot-code { display: grid; gap: var(--space-2xs); }
+.stress-counterexamples { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: var(--space-xs); align-items: start; }
+.stress-history { padding: var(--space-xs); }
+.stress-history-picker, .stress-history-preview { display: grid; gap: var(--space-xs); min-width: 0; font-size: var(--text-xs); }
+.stress-history-picker { margin-top: var(--space-xs); }
+.stress-history-picker :is(ul, p), .stress-history-preview dl { margin-block: 0; }
+.stress-history-picker ul { list-style: none; padding: 0; }
+.stress-history-picker li button { text-align: start; overflow-wrap: anywhere; white-space: normal; }
+.stress-history-picker li button[aria-pressed='true'] { color: var(--color-accent); background: var(--color-accent-soft); }
+.stress-oracle-source { margin: 0 var(--space-xs) var(--space-xs); }
+.stress-fill-dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; padding: var(--space-md); background: var(--color-surface); color: var(--color-ink); border: var(--rule-thin) solid var(--color-rule); border-radius: var(--radius-md); }
+.stress-fill-dialog::backdrop { background: rgb(16 31 48 / 45%); }
+.stress-fill-dialog h3 { margin: 0; }
+.stress-fill-dialog .stress-snapshot-meta { grid-template-columns: minmax(0, 124px) minmax(0, 1fr); }
+.stress-fill-dialog .button-row { flex-wrap: wrap; }
+.stress-ai-reference { padding: var(--space-xs); }
+.stress-ai-generator { margin-block: 0 var(--space-xs); }
+.stress-ai-dialog { width: min(640px, calc(100vw - 32px)); }
+.stress-ai-content, .stress-ai-field { display: grid; gap: var(--space-xs); min-width: 0; }
+.stress-ai-content > :is(p, dl) { margin: 0; }
+.stress-ai-field { font-size: var(--text-xs); }
+.stress-ai-field select { justify-self: start; }
+.stress-ai-field textarea { min-height: 160px; resize: vertical; font-family: var(--font-mono); }
+.stress-ai-field pre { max-height: min(360px, 45dvh); white-space: pre-wrap; overflow-wrap: anywhere; }
+.stress-personal-picker { margin-block: var(--space-xs); }
+.acm-case-controls .stress-personal-picker { margin-block: 0; }
+.stress-personal > dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-xs); margin: 0; font-size: var(--text-xs); }
+.stress-personal > dl dt { color: var(--color-muted); }
+.stress-personal > dl dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }

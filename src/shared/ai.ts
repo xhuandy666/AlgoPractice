@@ -1,4 +1,5 @@
 import type { AnswerFormat, AcmTestConfig, ExpectedOutputSource } from './answer-format';
+import type { AuthoringVision } from './authoring-ai';
 import type { Language } from './languages';
 /** Renderer-visible AI data. Credentials never appear in these structures. */
 export const AI_POLICY_VERSION = 'tilian-ai-policy-v2';
@@ -23,6 +24,17 @@ export interface AiProviderConfig {
   includeUsage: boolean;
   /** Optional for old settings/snapshots. Named profiles send only documented non-thinking options. */
   compatibility?: AiProviderCompatibility;
+  /** User-declared image input capability, independent of a text connection test. */
+  vision?: AuthoringVision;
+}
+export function isAuthoringVision(value: unknown): value is AuthoringVision {
+  return value === 'supported' || value === 'text-only' || value === 'unknown';
+}
+export interface AiModelVisionPreference {
+  endpoint: string;
+  compatibility: AiProviderCompatibility;
+  model: string;
+  vision: AuthoringVision;
 }
 export type AiProviderPresetId = 'deepseek-cn' | 'glm-cn' | 'qwen-cn';
 export interface AiProviderPreset {
@@ -35,9 +47,9 @@ export interface AiProviderPreset {
 }
 /** Public, renderer-safe configuration suggestions. No credentials, network calls or availability promises. */
 export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = Object.freeze([
-  { id: 'deepseek-cn' as const, label: 'DeepSeek', description: 'DeepSeek V4 Flash；关闭思考，使用 JSON 输出。',
-    docsUrl: 'https://api-docs.deepseek.com/api/create-chat-completion', verifiedAt: '2026-09-09',
-    config: Object.freeze({ compatibility: 'deepseek' as const, baseUrl: 'https://api.deepseek.com', model: 'deepseek-v4-flash', temperature: 0.2, maxOutputTokens: 4096, timeoutMs: 120000, jsonMode: true, includeUsage: true }) },
+  { id: 'deepseek-cn' as const, label: 'DeepSeek', description: 'DeepSeek Flash，支持截图输入。',
+    docsUrl: 'https://api-docs.deepseek.com/guides/vision/', verifiedAt: '2026-11-29',
+    config: Object.freeze({ compatibility: 'deepseek' as const, baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', temperature: 0.2, maxOutputTokens: 4096, timeoutMs: 120000, jsonMode: true, includeUsage: true, vision: 'supported' as const }) },
   { id: 'glm-cn' as const, label: '智谱 GLM', description: 'GLM-4.7-Flash；关闭思考，使用 JSON 输出。模型和额度以账户为准。',
     docsUrl: 'https://docs.bigmodel.cn/cn/guide/models/free/glm-4.7-flash', verifiedAt: '2026-09-09',
     config: Object.freeze({ compatibility: 'glm' as const, baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4.7-flash', temperature: 0.2, maxOutputTokens: 4096, timeoutMs: 120000, jsonMode: true, includeUsage: false }) },
@@ -51,7 +63,7 @@ export function createAiProviderPreset(presetId: string, configId: string): AiPr
   if (!preset || typeof configId !== 'string' || !configId.trim() || configId.length > 256 || /[\u0000-\u001f\u007f]/.test(configId)) throw new Error('AI 预设或配置标识无效。');
   return { id: configId, ...preset.config };
 }
-export interface AiProviderState { config: AiProviderConfig | null; hasKey: boolean; /** Explicit opt-in; only newly completed official submissions trigger analysis. */ autoAnalyzeOfficial?: boolean; /** null means OS encryption has not been probed; credential operations check it when needed. */ secureStorageAvailable: boolean | null; }
+export interface AiProviderState { config: AiProviderConfig | null; hasKey: boolean; modelVisions?: AiModelVisionPreference[]; /** Explicit opt-in; only newly completed official submissions trigger analysis. */ autoAnalyzeOfficial?: boolean; /** null means OS encryption has not been probed; credential operations check it when needed. */ secureStorageAvailable: boolean | null; }
 export interface AiRequestInput {
   requestId: string;
   attemptId: string;
@@ -152,7 +164,8 @@ export interface AiResponse {
 export type AiErrorCode = 'NOT_CONFIGURED' | 'CREDENTIAL_UNAVAILABLE' | 'INVALID_CONFIG' | 'INVALID_REQUEST'
   | 'STRICT_MODE' | 'AUTH' | 'RATE_LIMITED' | 'TIMEOUT' | 'NETWORK' | 'PROVIDER'
   | 'UNSUPPORTED_RESPONSE' | 'RESPONSE_TOO_LARGE' | 'FORMAT_INVALID' | 'POLICY_VIOLATION'
-  | 'CANCELLED' | 'INTERRUPTED' | 'STALE_PATCH' | 'REQUEST_CONFLICT' | 'STORAGE';
+  | 'CANCELLED' | 'INTERRUPTED' | 'STALE_PATCH' | 'REQUEST_CONFLICT' | 'STORAGE'
+  | 'AUTHORING_INPUT_TOO_LARGE' | 'AUTHORING_PREVIEW_EXPIRED' | 'AUTHORING_BUSY' | 'VISION_REJECTED';
 /** Fixed diagnostic categories only; never include provider text or credentials. */
 export const AI_VALIDATION_REASONS = ['shape', 'schemaKind', 'localRun', 'officialRun', 'testCase', 'quote', 'evidenceKind', 'evidenceReference', 'patchHash', 'patchClipped', 'patchGrounding', 'patchRange', 'patchKind', 'codeConflict', 'noteKind', 'guarantee', 'officialSuccess', 'localSuccess'] as const;
 export type AiValidationReason = typeof AI_VALIDATION_REASONS[number];

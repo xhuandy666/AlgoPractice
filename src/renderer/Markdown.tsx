@@ -3,12 +3,12 @@ import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 
 const attachment = /^algopractice:\/\/app\/attachment\/([a-f0-9]{64})$/;
-export function Markdown({ text, onOpenLink, onAttachment }: { text: string; onOpenLink?: (url: string) => void; onAttachment?: (hash: string) => void }) {
+export function Markdown({ text, mode = 'note', onOpenLink, onAttachment }: { text: string; mode?: 'note' | 'statement'; onOpenLink?: (url: string) => void; onAttachment?: (hash: string) => void }) {
   const html = useMemo(() => {
     const source = marked.parse(text, { async: false, gfm: true });
     const safe = DOMPurify.sanitize(source, {
       ALLOWED_TAGS: ['p', 'br', 'strong', 'b', 'em', 'i', 's', 'code', 'pre', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'hr', 'blockquote', 'img', 'a'],
-      ALLOWED_ATTR: ['src', 'href', 'alt', 'title', 'colspan', 'rowspan'], ALLOW_DATA_ATTR: false,
+      ALLOWED_ATTR: mode === 'statement' ? ['alt', 'title', 'colspan', 'rowspan'] : ['src', 'href', 'alt', 'title', 'colspan', 'rowspan'], ALLOW_DATA_ATTR: false,
       ALLOWED_URI_REGEXP: /^(?:https?:\/\/|algopractice:\/\/app\/attachment\/[a-f0-9]{64}$)/,
     });
     const document = new DOMParser().parseFromString(safe, 'text/html');
@@ -23,7 +23,7 @@ export function Markdown({ text, onOpenLink, onAttachment }: { text: string; onO
       link.removeAttribute('target');
     });
     return document.body.innerHTML;
-  }, [text]);
+  }, [text, mode]);
   return <div className="markdown-content" onClick={event => {
     const link = (event.target as Element).closest('a'); if (!link) return;
     event.preventDefault(); const href = link.getAttribute('href') || ''; const match = href.match(attachment);

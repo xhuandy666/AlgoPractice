@@ -66,7 +66,8 @@ for (const { name, provider } of providers) test(`AI ${name} completes through S
   const service = new AiService({ ...serviceOptions, repository: store });
   const record = await service.request(request);
   assert.equal(record.status, 'completed'); assert.equal(calls, 1);
-  assert.deepEqual(record.snapshot.provider, normalized);
+  const { vision: _vision, ...textProvider } = normalized;
+  assert.deepEqual(record.snapshot.provider, textProvider);
   assert.equal(record.requestHash, originalHash);
   assert.deepEqual(record.snapshot.conversationMemory, emptyMemory);
   assert.deepEqual(store.getAIRequest(record.id), record);

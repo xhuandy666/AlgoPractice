@@ -82,7 +82,7 @@ test('AbortSignal still reaches an in-progress response body after headers have 
   const waiting = reader.read(); abort.abort();
   await assert.rejects(waiting, { name: 'AbortError' }); assert.equal(f.requests[0].aborts, 1);
   assert.equal(getEventListeners(abort.signal, 'abort').length, 0);
-  assert.equal(message.listenerCount('data'), 0); assert.equal(message.listenerCount('end'), 0);
+  assert.equal(message.listenerCount('readable'), 0); assert.equal(message.listenerCount('end'), 0);
 });
 
 test('cancelling the Web body stops the actual request rather than just dropping the response reader', async () => {
@@ -120,11 +120,22 @@ test('a slow reader applies byte-based backpressure and resumes until the comple
   assert.equal(produced, total); assert.equal(f.requests[0].aborts, 0);
 });
 
-test('a producer that ignores backpressure cannot accumulate an unbounded Web stream queue', async () => {
+test('a single coalesced Chromium buffer is drained in bounded slices without losing bytes', async () => {
   const f = fixture(), pending = f.fetch(url, {}), message = f.requests[0].response(), response = await pending;
-  for (let i = 0; i < 20; i++) message.emit('data', Buffer.alloc(64 * 1024));
-  await assert.rejects(response.arrayBuffer(), /bounded stream buffer/);
-  assert.equal(f.requests[0].aborts, 1);
+  const combined = Buffer.alloc(2 * 1024 * 1024 + 3, 0xff);
+  message.push(combined); message.push(null);
+  const reader = response.body!.getReader();
+  const first = await reader.read();
+  assert.equal(first.value?.byteLength, 64 * 1024);
+  await nextTurn();
+  assert.ok(message.readableLength >= combined.length - 2 * 64 * 1024);
+  const chunks: Uint8Array[] = first.value ? [first.value] : [];
+  for (let next = await reader.read(); !next.done; next = await reader.read()) {
+    assert.ok(next.value.byteLength <= 64 * 1024);
+    chunks.push(next.value);
+  }
+  assert.deepEqual(Buffer.concat(chunks), combined);
+  assert.equal(f.requests[0].aborts, 0);
 });
 
 for (const statusCode of [204, 205, 304]) test(`HTTP ${statusCode} returns a legal null-body Response and stops the network stream`, async () => {

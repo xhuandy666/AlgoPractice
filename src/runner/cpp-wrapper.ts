@@ -28,15 +28,76 @@ function encode(expression: string, type: ValueType): string {
 export function cppWrapper(adapter: Adapter, cases: TestCase[]): string {
   const branches = cases.map((test, index) => {
     const declarations = adapter.params.map((type, i) => `${cppType(type)} a${i} = ${literal(test.args![i], type)};`).join('\n');
-    const call = `Solution().${adapter.method}(${adapter.params.map((_, i) => `a${i}`).join(',')})`;
-    let invoke = `auto result = ${call}; return ${encode('result', observedType(adapter))};`;
-    if (adapter.inPlaceArg !== undefined) {
-      const span = adapter.inPlaceRange;
-      invoke = span ? `${span.end === 'return' ? `auto used = ${call};` : `${call};`} auto result = ap_runner::slice(a${adapter.inPlaceArg}, ${span.start ?? 0}, ${span.end === 'return' ? 'used' : span.end}); return ${encode('result', observedType(adapter))};` : `${call}; return ${encode(`a${adapter.inPlaceArg}`, observedType(adapter))};`;
-    }
-    return `case ${index}: { ${declarations}\n${invoke} }`;
+    return `case ${index}: { ${declarations}\n${cppObservation(adapter)} }`;
   }).join('\n');
   return cppProgram([...adapter.params, adapter.returns], branches);
+}
+
+function cppObservation(adapter: Adapter): string {
+  const call = `Solution().${adapter.method}(${adapter.params.map((_, i) => `a${i}`).join(',')})`;
+  const kind = observedType(adapter);
+  if (adapter.inPlaceArg === undefined) return `auto result = ${call}; return ${encode('result', kind)};`;
+  const span = adapter.inPlaceRange;
+  const observed = `a${adapter.inPlaceArg}`;
+  if (!span) return `${call}; return ${encode(observed, kind)};`;
+  return `${span.end === 'return' ? `auto used = ${call};` : `${call};`} auto result = ap_runner::slice(${observed}, ${span.start ?? 0}, ${span.end === 'return' ? 'used' : span.end}); return ${encode('result', kind)};`;
+}
+
+function readCppArgument(type: ValueType): string {
+  if (typeof type !== 'string') {
+    const element = 'array' in type ? type.array : type.list;
+    return `input.collection([&]() { return ${readCppArgument(element)}; })`;
+  }
+  switch (type) {
+    case 'int': return 'input.integer32()';
+    case 'int64': return 'input.number<long long, uint64_t>()';
+    case 'bigint': throw new Error('C++ portable function adapters do not support bigint');
+    case 'float': return 'input.number<double, uint64_t>()';
+    case 'boolean': return 'input.flag()';
+    case 'string': return 'input.text()';
+    case 'char': return 'static_cast<char>(input.byte())';
+    case 'listnode': return 'list(input.collection([&]() { return input.integer32(); }))';
+    case 'treenode': return 'tree(input.collection([&]() -> std::optional<int> { if (!input.flag()) return std::nullopt; return input.integer32(); }))';
+  }
+}
+
+export function cppStressWrapper(adapter: Adapter): string {
+  const declarations = adapter.params.map((type, i) => `  ${cppType(type)} a${i} = ${readCppArgument(type)};`).join('\n');
+  return cppProgram([...adapter.params, adapter.returns], '', `class Input {
+  std::ifstream file;
+public:
+  explicit Input(const char* path) : file(path, std::ios::binary) {
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+  }
+  unsigned char byte() { return static_cast<unsigned char>(file.get()); }
+  bool flag() { return byte() != 0; }
+  template<class T, class UInt> T number() {
+    static_assert(sizeof(T) == sizeof(UInt));
+    UInt bits = 0;
+    for (size_t i = 0; i < sizeof(UInt); i++) bits = (bits << 8) | byte();
+    T value;
+    std::memcpy(&value, &bits, sizeof(T));
+    return value;
+  }
+  int integer32() { return number<int32_t, uint32_t>(); }
+  std::string text() {
+    std::string value(number<uint32_t, uint32_t>(), '\\0');
+    file.read(value.data(), static_cast<std::streamsize>(value.size()));
+    return value;
+  }
+  template<class Read> auto collection(Read read) {
+    size_t size = number<uint32_t, uint32_t>();
+    std::vector<decltype(read())> values;
+    values.reserve(size);
+    for (size_t i = 0; i < size; i++) values.push_back(read());
+    return values;
+  }
+};
+std::string invoke(const char* file) {
+  Input input(file);
+${declarations}
+  ${cppObservation(adapter)}
+}`);
 }
 /** Design problems: build the class with new (LeetCode's C++ templates), call its methods in order and encode one value
  * per operation. Arguments are declared as locals first, since templates often take non-const references
@@ -57,7 +118,7 @@ export function cppDesignWrapper(adapter: DesignAdapter, cases: TestCase[]): str
   }).join('\n');
   return cppProgram([...adapter.constructorParams, ...adapter.methods.flatMap(method => [...method.params, method.returns])], branches);
 }
-function cppProgram(types: Array<ValueType | 'void'>, branches: string): string {
+function cppProgram(types: Array<ValueType | 'void'>, branches: string, dynamicInvoke?: string): string {
   const list = types.some(t => containsValueType(t, 'listnode'));
   const tree = types.some(t => containsValueType(t, 'treenode'));
   return `#include <bits/stdc++.h>
@@ -93,18 +154,18 @@ template<class T> std::string boolean(T value) {static_assert(std::is_same_v<T,b
 template<class T> std::string character(T value) {static_assert(std::is_same_v<T,char>||std::is_same_v<T,unsigned char>||std::is_same_v<T,signed char>, "Adapter requires a character return");unsigned char byte=static_cast<unsigned char>(value);if(byte>127)throw Invalid("Expected one ASCII character output");return quote(std::string(1,static_cast<char>(byte)));}
 template<class T,class Encode> std::string array(const std::vector<T>& values,Encode encode) {std::string out="[";for(size_t i=0;i<values.size();i++){if(i)out+=",";if constexpr(std::is_same_v<T,bool>)out+=encode(static_cast<bool>(values[i]));else out+=encode(values[i]);}return out+"]";}
 template<class T,class End> std::vector<T> slice(const std::vector<T>& values,int start,End endValue) {long long end=checkedInteger(endValue);if(start<0||end<start||static_cast<unsigned long long>(end)>values.size())throw Invalid("Invalid in-place effective range");return std::vector<T>(values.begin()+start,values.begin()+static_cast<size_t>(end));}
-${list ? `ListNode* list(std::initializer_list<int> values) {ListNode* head=nullptr;auto it=values.end();while(it!=values.begin()){--it;head=new ListNode(*it,head);}return head;}
+${list ? `ListNode* list(const std::vector<int>& values) {ListNode* head=nullptr;auto it=values.end();while(it!=values.begin()){--it;head=new ListNode(*it,head);}return head;}
 std::string listJSON(ListNode* node) {std::vector<int> values;std::unordered_set<ListNode*> seen;while(node){if(!seen.insert(node).second||seen.size()>10000)throw Invalid("Cyclic/oversized ListNode output unsupported");values.push_back(node->val);node=node->next;}return array(values,[](int value){return integer32(value);});}` : ''}
-${tree ? `TreeNode* tree(std::initializer_list<std::optional<int>> inputValues) {std::vector<std::optional<int>> values(inputValues);if(values.empty()||!values[0])return nullptr;TreeNode* root=new TreeNode(*values[0]);std::queue<TreeNode*> queue;queue.push(root);size_t i=1;while(!queue.empty()&&i<values.size()){TreeNode* n=queue.front();queue.pop();if(values[i]){n->left=new TreeNode(*values[i]);queue.push(n->left);}i++;if(i<values.size()){if(values[i]){n->right=new TreeNode(*values[i]);queue.push(n->right);}i++;}}return root;}
+${tree ? `TreeNode* tree(const std::vector<std::optional<int>>& values) {if(values.empty()||!values[0])return nullptr;TreeNode* root=new TreeNode(*values[0]);std::queue<TreeNode*> queue;queue.push(root);size_t i=1;while(!queue.empty()&&i<values.size()){TreeNode* n=queue.front();queue.pop();if(values[i]){n->left=new TreeNode(*values[i]);queue.push(n->left);}i++;if(i<values.size()){if(values[i]){n->right=new TreeNode(*values[i]);queue.push(n->right);}i++;}}return root;}
 std::string treeJSON(TreeNode* node) {std::vector<std::optional<int>> values;if(!node)return "[]";std::queue<TreeNode*> queue;std::unordered_set<TreeNode*> seen;queue.push(node);while(!queue.empty()){TreeNode* n=queue.front();queue.pop();if(!n){values.push_back(std::nullopt);continue;}if(!seen.insert(n).second||seen.size()>10000)throw Invalid("Cyclic/shared/oversized TreeNode output unsupported");values.push_back(n->val);queue.push(n->left);queue.push(n->right);}while(!values.empty()&&!values.back())values.pop_back();return array(values,[](const std::optional<int>& value){return value?integer32(*value):"null";});}` : ''}
 }
 using namespace std;
 #include "solution.cpp"
 namespace ap_runner {
-std::string invoke(int index) {switch(index) {${branches}};throw Invalid("Invalid test index");}
+${dynamicInvoke ?? `std::string invoke(int index) {switch(index) {${branches}};throw Invalid("Invalid test index");}`}
 }
 int main(int argc,char** argv) {
- try {if(argc!=4)throw std::runtime_error("Generated wrapper arguments are invalid");std::string output=ap_runner::invoke(std::stoi(argv[1]));if(output.size()>std::stoull(argv[3]))throw ap_runner::Limit();std::ofstream file(argv[2],std::ios::binary);file.exceptions(std::ios::failbit|std::ios::badbit);file.write(output.data(),static_cast<std::streamsize>(output.size()));}
+ try {if(argc!=4)throw std::runtime_error("Generated wrapper arguments are invalid");std::string output=ap_runner::invoke(${dynamicInvoke ? 'argv[1]' : 'std::stoi(argv[1])'});if(output.size()>std::stoull(argv[3]))throw ap_runner::Limit();std::ofstream file(argv[2],std::ios::binary);file.exceptions(std::ios::failbit|std::ios::badbit);file.write(output.data(),static_cast<std::streamsize>(output.size()));}
  catch(const ap_runner::Limit& error){std::cerr<<"ALGOPRACTICE_ERROR:output_limit:"<<error.what()<<"\\n";return 1;}
  catch(const ap_runner::Invalid& error){std::cerr<<"ALGOPRACTICE_ERROR:invalid_return:"<<error.what()<<"\\n";return 1;}
  catch(const std::exception& error){std::cerr<<"ALGOPRACTICE_ERROR:runtime_exception:"<<error.what()<<"\\n";return 1;}

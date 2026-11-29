@@ -4,7 +4,6 @@ import type { UpdateFetch } from './update-installer';
 
 export type UpdateRequestFactory = (options: ClientRequestConstructorOptions) => ClientRequest;
 const HIGH_WATER_MARK = 64 * 1024;
-const MAX_QUEUED_BYTES = 1024 * 1024;
 const CREDENTIAL_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie', 'cookie2', 'x-github-token', 'x-access-token', 'x-api-key']);
 // Electron can emit an error even after its writable request has closed. Keep only this stateless guard after cleanup.
 const ignoreLateError = () => {};
@@ -44,7 +43,7 @@ export function createUpdateFetch(requestFactory: UpdateRequestFactory): UpdateF
           request.on('error', ignoreLateError);
         }
         if (incoming) {
-          incoming.removeListener('end', onEnd); incoming.removeListener('data', onData);
+          incoming.removeListener('end', onEnd); incoming.removeListener('readable', readAvailable);
           incoming.removeListener('aborted', onRequestAbort); incoming.removeListener('close', onResponseClose);
           incoming.removeListener('error', onRequestError); incoming.on('error', ignoreLateError);
         }
@@ -56,21 +55,23 @@ export function createUpdateFetch(requestFactory: UpdateRequestFactory): UpdateF
           if (!settled) { settled = true; reject(error); }
           else controller?.error(error);
         } else if (!cancelled) controller?.close();
+        const ownedRequest = request;
         cleanup();
+        incoming = undefined; controller = undefined; request = undefined;
         // Mark terminal and install the late-error guard before abort can synchronously emit events.
-        if (abort) { try { request?.abort(); } catch { /* The request is already terminal. */ } }
+        if (abort) { try { ownedRequest?.abort(); } catch { /* The request is already terminal. */ } }
       };
       const onSignalAbort = () => stop(signal?.reason ?? abortError(), true);
       const onRequestAbort = () => stop(abortError(), true);
       const onRequestError = (error: Error) => stop(error, true);
       const onResponseClose = () => { if (!terminal) stop(new Error('Update response closed before its body ended.'), true); };
       const onEnd = () => stop();
-      const onData = (chunk: Buffer) => {
-        if (terminal || !controller) return;
-        const queued = HIGH_WATER_MARK - (controller.desiredSize ?? 0);
-        if (chunk.byteLength + queued > MAX_QUEUED_BYTES) { stop(new Error('Update response exceeded its bounded stream buffer.'), true); return; }
-        controller.enqueue(new Uint8Array(chunk));
-        if ((controller.desiredSize ?? 0) <= 0) incoming?.pause();
+      const readAvailable = () => {
+        const capacity = controller?.desiredSize ?? 0;
+        if (terminal || !incoming || !controller || capacity <= 0) return;
+        // Electron can combine multiple network chunks. Read only the bytes the Web queue can accept.
+        const chunk: unknown = incoming.read(Math.min(capacity, incoming.readableLength));
+        if (chunk instanceof Uint8Array) controller.enqueue(new Uint8Array(chunk));
       };
       const onRedirect = (statusCode: number, _method: string, location: string, values: Record<string, string[]>) => {
         if (terminal) return;
@@ -94,12 +95,11 @@ export function createUpdateFetch(requestFactory: UpdateRequestFactory): UpdateF
           }
           const body = new ReadableStream<Uint8Array>({
             start(value) { controller = value; },
-            pull() { if (!terminal) incoming?.resume(); },
+            pull: readAvailable,
             cancel() { stop(undefined, true, true); },
           }, { highWaterMark: HIGH_WATER_MARK, size: chunk => chunk.byteLength });
-          // Register end/error before data: attaching data may start Electron's buffered stream.
           incoming.on('end', onEnd); incoming.on('aborted', onRequestAbort);
-          incoming.on('error', onRequestError); incoming.on('close', onResponseClose); incoming.on('data', onData);
+          incoming.on('error', onRequestError); incoming.on('close', onResponseClose); incoming.on('readable', readAvailable);
           const result = new Response(body, options); settled = true; resolve(result);
         } catch (error) { stop(error, true); }
       };

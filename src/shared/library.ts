@@ -1,6 +1,8 @@
 import type { Language, ProblemAdapter, TestCase } from '../runner/types';
+import type { IntakeContentDetails } from './interview-intake';
 
-export type ProblemSource = 'local' | 'leetcode-cn' | 'file';
+export type StudyListSource = 'local' | 'leetcode-cn' | 'file';
+export type ProblemSource = StudyListSource | 'custom_interview';
 
 /** Content capabilities are evidence, not a precomputed "runnable" promise. */
 export interface ProblemContent {
@@ -11,7 +13,7 @@ export interface ProblemContent {
   sourceUrl?: string;
   sourceId?: string;
   description: string;
-  descriptionFormat: 'plain' | 'html';
+  descriptionFormat: 'plain' | 'html' | 'markdown';
   constraints: string[];
   mode: 'function' | 'acm';
   acmCompare?: 'normalized' | 'exact';
@@ -20,6 +22,7 @@ export interface ProblemContent {
   starter: Partial<Record<Language, string>>;
   supportReason?: string;
   media?: { complete: boolean; missingUrls: string[] };
+  intake?: IntakeContentDetails;
   source: ProblemSource;
 }
 
@@ -48,7 +51,7 @@ export interface StudyListItem {
 export interface ListSnapshotInput {
   id: string;
   title: string;
-  source: ProblemSource;
+  source: StudyListSource;
   sourceUrl?: string;
   chapters: ListChapter[];
   items: StudyListItem[];
@@ -107,7 +110,7 @@ export interface CreateImportJobInput {
   requestKey?: string;
   title: string;
   input: string;
-  source: ProblemSource;
+  source: StudyListSource;
   sourceUrl?: string;
   list?: ListSnapshotInput;
   items: ImportItemSeed[];
@@ -118,7 +121,7 @@ export interface ImportJob {
   requestKey: string;
   title: string;
   input: string;
-  source: ProblemSource;
+  source: StudyListSource;
   sourceUrl?: string;
   list?: ListSnapshotInput;
   status: ImportJobStatus;

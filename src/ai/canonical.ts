@@ -1,6 +1,6 @@
 import { normalizeAiBaseUrl, aiCompletionEndpoint } from '../shared/ai-endpoint.ts';
 import { createHash } from 'node:crypto';
-import { type AiProviderConfig, type AiRequestInput } from '../shared/ai.ts';
+import { isAuthoringVision, type AiProviderConfig, type AiRequestInput } from '../shared/ai.ts';
 import { AiServiceError } from './errors.ts';
 
 export const sha256 = (value: string | Uint8Array): string => createHash('sha256').update(value).digest('hex');
@@ -24,7 +24,7 @@ export function identifier(value: unknown): string {
 const object = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 export function normalizeProviderConfig(input: unknown): AiProviderConfig {
   if (!object(input)) throw new AiServiceError('INVALID_CONFIG');
-  const allowed = ['id', 'baseUrl', 'model', 'temperature', 'maxOutputTokens', 'timeoutMs', 'jsonMode', 'includeUsage', 'compatibility'];
+  const allowed = ['id', 'baseUrl', 'model', 'temperature', 'maxOutputTokens', 'timeoutMs', 'jsonMode', 'includeUsage', 'compatibility', 'vision'];
   if (Object.keys(input).some(key => !allowed.includes(key))) throw new AiServiceError('INVALID_CONFIG');
   let id: string;
   try { id = identifier(input.id); } catch { throw new AiServiceError('INVALID_CONFIG'); }
@@ -35,8 +35,10 @@ export function normalizeProviderConfig(input: unknown): AiProviderConfig {
   if ((input.jsonMode !== undefined && typeof input.jsonMode !== 'boolean') || (input.includeUsage !== undefined && typeof input.includeUsage !== 'boolean')) throw new AiServiceError('INVALID_CONFIG');
   if (input.compatibility !== undefined && (typeof input.compatibility !== 'string' || !['openai-compatible', 'deepseek', 'glm', 'qwen'].includes(input.compatibility))) throw new AiServiceError('INVALID_CONFIG');
   if (input.compatibility === 'glm' && (temperature > 1 || Math.abs(temperature * 100 - Math.round(temperature * 100)) > 1e-9)) throw new AiServiceError('INVALID_CONFIG');
+  if (input.vision !== undefined && !isAuthoringVision(input.vision)) throw new AiServiceError('INVALID_CONFIG');
   return { id, baseUrl, model: input.model.trim(), temperature, maxOutputTokens, timeoutMs, jsonMode: input.jsonMode === true, includeUsage: input.includeUsage !== false,
-    ...(input.compatibility !== undefined ? { compatibility: input.compatibility as AiProviderConfig['compatibility'] } : {}) };
+    ...(input.compatibility !== undefined ? { compatibility: input.compatibility as AiProviderConfig['compatibility'] } : {}),
+    ...(input.vision !== undefined ? { vision: input.vision } : {}) };
 }
 export function completionEndpoint(config: AiProviderConfig): string {
   const base = normalizeProviderConfig(config).baseUrl;

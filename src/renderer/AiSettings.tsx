@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import type { DesktopBridge } from '../shared/bridge';
 import { aiCompletionEndpoint } from '../shared/ai-endpoint';
-import { AI_PROVIDER_PRESETS, createAiProviderPreset } from '../shared/ai';
+import { AI_PROVIDER_PRESETS, createAiProviderPreset, isAuthoringVision } from '../shared/ai';
 import type { AiConnectionResult, AiProviderConfig, AiProviderState, AiUsageSummary, AiUsageTotals } from '../shared/ai';
 import { errorText, dateTime } from './ui';
 import { useEditsFrozen } from './pending-saves';
 import { HelpHint } from './HelpHint';
 
 const initial: AiProviderConfig = { id: '', ...AI_PROVIDER_PRESETS[0].config };
+function modelIdentity(config: AiProviderConfig) {
+  try { return { endpoint: aiCompletionEndpoint(config.baseUrl), model: config.model.trim(), compatibility: config.compatibility ?? 'openai-compatible' }; }
+  catch { return null; }
+}
 const tokens = (value: number) => value.toLocaleString('zh-CN');
 const usageLine = (totals: AiUsageTotals) => totals.requests ? `${totals.requests} 次提问 · 调用 ${totals.calls} 次 · ${tokens(totals.tokens)} Token` : '暂无记录';
 /** Provider-reported totals only: tokens are never estimated and money is not computed, since prices differ by provider and model. */
@@ -31,7 +35,27 @@ export function AiSettings({ api, onError }: { api: DesktopBridge | undefined; o
   useEffect(() => { let alive = true; if (api) void api.aiUsage().then(value => { if (alive) setUsage(value); }).catch(() => {}); return () => { alive = false; }; }, [api]);
   const selectedPreset = AI_PROVIDER_PRESETS.find(preset => preset.config.baseUrl === form.baseUrl && preset.config.model === form.model && preset.config.compatibility === form.compatibility);
   const dirty = JSON.stringify(form) !== JSON.stringify(provider?.config ?? initial) || Boolean(key);
-  function update<K extends keyof AiProviderConfig>(field: K, value: AiProviderConfig[K]) { setForm(previous => ({ ...previous, [field]: value })); setMessage(''); setConnection(null); }
+  function withRememberedVision(config: AiProviderConfig) {
+    const identity = modelIdentity(config);
+    const preference = provider?.modelVisions?.find(entry => entry.endpoint === identity?.endpoint && entry.model === identity.model && entry.compatibility === identity.compatibility);
+    return preference ? { ...config, vision: preference.vision } : config;
+  }
+  function update<K extends keyof AiProviderConfig>(field: K, value: AiProviderConfig[K]) {
+    setForm(previous => {
+      const next = { ...previous, [field]: value };
+      const identityChanged = (field === 'baseUrl' || field === 'model' || field === 'compatibility')
+        && JSON.stringify(modelIdentity(previous)) !== JSON.stringify(modelIdentity(next));
+      if (!identityChanged) return next;
+      const { vision: _vision, ...config } = next;
+      return withRememberedVision(config);
+    });
+    setMessage(''); setConnection(null);
+  }
+  function selectPreset(preset: string) {
+    if (preset === 'custom') { update('compatibility', 'openai-compatible'); return; }
+    setForm(withRememberedVision(createAiProviderPreset(preset, crypto.randomUUID())));
+    setMessage(''); setConnection(null);
+  }
   async function save() {
     if (!api || !provider || working.current || frozen) return;
     const secret = key.trim();
@@ -63,12 +87,14 @@ export function AiSettings({ api, onError }: { api: DesktopBridge | undefined; o
   }
   return <section className="settings-section" aria-labelledby="ai-settings-title"><div><div className="heading-with-help"><h3 id="ai-settings-title">AI 接口</h3><HelpHint label="AI 密钥存储说明">Key 由系统加密存储，不写入普通设置、日志或备份；界面只显示是否已配置。</HelpHint></div><p>提问或自动分析时，会向所选提供商发送题面、代码、运行结果与近期对话。</p></div>
     <form className="p3-form" onSubmit={event => { event.preventDefault(); void save(); }}>
-      <label>模型提供商<select aria-label="模型提供商" value={selectedPreset?.id ?? 'custom'} disabled={locked} onChange={event => { setForm(event.target.value === 'custom' ? { ...form, compatibility: 'openai-compatible' } : createAiProviderPreset(event.target.value, crypto.randomUUID())); setConnection(null); setMessage(''); }}>
+      <label>模型提供商<select aria-label="模型提供商" value={selectedPreset?.id ?? 'custom'} disabled={locked} onChange={event => selectPreset(event.target.value)}>
         {AI_PROVIDER_PRESETS.map(preset => <option key={preset.id} value={preset.id}>{preset.label}</option>)}<option value="custom">自定义兼容接口</option>
       </select></label>
       {selectedPreset && <p className="field-help"><button type="button" className="text-button" onClick={() => { void api?.openWebLink(selectedPreset.docsUrl).catch(error => onError(errorText(error))); }}>提供商说明</button></p>}
       <label>接口地址<input type="url" required value={form.baseUrl} placeholder="https://你的提供商/v1" disabled={locked} onChange={event => update('baseUrl', event.target.value)} /></label>
       <label>模型名称<input required value={form.model} placeholder="填写提供商支持的模型名称" disabled={locked} onChange={event => update('model', event.target.value)} /></label>
+      <label>模型输入能力<select aria-label="模型输入能力" disabled={locked} value={form.vision ?? 'unknown'} onChange={event => { const vision = event.target.value; if (isAuthoringVision(vision)) update('vision', vision); }}><option value="unknown">未知</option><option value="supported">支持视觉</option><option value="text-only">仅文本</option></select></label>
+      <p className="field-help">按接口地址、提供商和模型记录。连接测试只验证文本请求。</p>
       <label>API Key<input type="password" autoComplete="off" spellCheck={false} value={key} disabled={locked || provider?.secureStorageAvailable === false} placeholder={provider?.hasKey ? '已保存；留空保留，输入可替换' : '粘贴后点击保存'} onChange={event => { setKey(event.target.value); setMessage(''); }} /></label>
       {provider?.secureStorageAvailable === false && <p className="field-help error-text">系统加密存储当前不可用，暂时不能保存 Key。</p>}
       <details><summary>模型参数与兼容选项</summary><div className="p3-form">

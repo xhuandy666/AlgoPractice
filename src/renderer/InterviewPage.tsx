@@ -41,9 +41,13 @@ export function InterviewPage({api,lists=NO_LISTS,onError,onNavigate}:{api:Deskt
     <div className="interview-setup"><form onSubmit={e=>{e.preventDefault();void check(rules);}}>
       <div className="heading-with-help"><h3>本场规则</h3><HelpHint label="面试模式说明">严格模式仅开放题面、代码和本地测试。中途可转为辅导模式，转换记录会永久保留。</HelpHint></div>
       <div className="interview-scope"><label>题目范围<select aria-label="题目范围" value={rules.listId??''} disabled={Boolean(busy||state.active)} onChange={e=>update('listId',e.target.value||null)}><option value="">全部题库</option>{lists.map(list=><option key={list.id} value={list.id}>{list.title} · {new Set(list.items.map(item=>item.problemId)).size} 题</option>)}</select></label>
-        <p className="field-help">{rules.listId?'只从这张题单里抽题，数量不够时不会用其他题目补。':'想用一张力扣题单组卷？先导入题单，再回到这里选择它。'}<button type="button" className="text-button" onClick={()=>onNavigate('sources')}>导入题单</button></p></div>
+        <p className="field-help">{rules.listId?'只从这张题单里抽题，数量不够时不会用其他题目补。':'可选用已导入或自行建立的题单。'}<button type="button" className="text-button" onClick={()=>onNavigate('sources')}>导入题单</button></p></div>
       <div className="interview-fields"><label>面试模式<select aria-label="面试模式" value={rules.mode} disabled={Boolean(busy||state.active)} onChange={e=>update('mode',e.target.value as InterviewRules['mode'])}><option value="strict">严格模式</option><option value="coached">辅导模式</option></select></label>
       <label>作答语言<select aria-label="面试语言" value={rules.language} disabled={Boolean(busy||state.active)} onChange={e=>update('language',e.target.value as InterviewRules['language'])}>{LANGUAGES.map(language => <option key={language} value={language}>{languageLabel(language)}</option>)}</select></label>
+      <label>答题格式<select aria-label="面试答题格式" value={rules.answerFormat ?? ''} disabled={Boolean(busy||state.active)} onChange={event=>{
+        const format = event.target.value;
+        update('answerFormat', format === 'function' || format === 'acm' ? format : undefined);
+      }}><option value="">按题目原有格式</option><option value="function">函数式</option><option value="acm">ACM · 标准输入输出</option></select></label>
       <label>时长（分钟）<input aria-label="面试时长" type="number" min={1} max={240} value={rules.durationMinutes} onChange={e=>update('durationMinutes',Number(e.target.value))} /></label></div>
       <fieldset className="interview-counts"><legend>难度与题数 · 合计最多 10 道</legend>{(['easy','medium','hard'] as const).map(tier=><label key={tier} data-tier={tier}>{{easy:'简单',medium:'中等',hard:'困难'}[tier]}<input aria-label={`${{easy:'简单',medium:'中等',hard:'困难'}[tier]}题数`} type="number" min={0} max={10} value={rules.counts[tier]} onChange={e=>update('counts',{...rules.counts,[tier]:Number(e.target.value)})} /></label>)}</fieldset>
       <label className="p3-field">主题（任选其一，逗号分隔）<input value={tagText} placeholder="留空为全部主题" onChange={e=>{setTagText(e.target.value);update('tags',e.target.value.split(/[,，]/).map(t=>t.trim()).filter(Boolean));}} /></label>

@@ -2,6 +2,8 @@ import { useMemo, type ReactNode } from 'react';
 import DOMPurify from 'dompurify';
 import type { ProblemContent } from '../shared/library';
 import type { RunArchive } from '../shared/bridge';
+import { intakeImageUrl } from '../shared/interview-intake';
+import { Markdown } from './Markdown';
 
 export const statusText: Record<RunArchive['result']['status'], string> = {
   passed: '本地测试通过', completed: '运行完成 · 未判定', wrong_answer: '答案不符', compile_error: '编译错误',
@@ -52,7 +54,7 @@ export function PageIntro({ tone, icon, title, help, description, children }: { 
     {children}
   </div>;
 }
-export function Statement({ content }: { content: ProblemContent }) {
+export function Statement({ content, draftId }: { content: ProblemContent; draftId?: string }) {
   const html = useMemo(() => {
     if (content.descriptionFormat !== 'html') return '';
     const safe = DOMPurify.sanitize(content.description, {
@@ -68,10 +70,32 @@ export function Statement({ content }: { content: ProblemContent }) {
     });
     return document.body.innerHTML;
   }, [content.description, content.descriptionFormat]);
+  const custom = content.source === 'custom_interview';
+  const images = content.intake?.images ?? [];
+  const intake = content.intake;
+  const runnableSamples = intake?.samples.filter(sample => sample.hasInput) ?? [];
   return <div className="statement-content">
-    {content.description ? content.descriptionFormat === 'html' ? <div className="statement-html" dangerouslySetInnerHTML={{ __html: html }} /> : <p className="problem-description">{content.description}</p> : <p className="muted">当前仅保存了题目链接，可在导入页继续准备题面。</p>}
+    {content.description ? content.descriptionFormat === 'html' ? <div className="statement-html" dangerouslySetInnerHTML={{ __html: html }} />
+      : content.descriptionFormat === 'markdown' ? <Markdown text={content.description} mode="statement" />
+      : <p className="problem-description">{content.description}</p>
+      : !images.length && <p className="muted">{custom ? '尚未填写题面或添加截图。' : '当前仅保存了题目链接，可在导入页继续准备题面。'}</p>}
+    {images.length > 0 && <div className="statement-intake-images" aria-label="题面截图">{images.map((image, index) => <figure key={image.hash + '-' + index}>
+      <img src={intakeImageUrl(content.id, image.hash, draftId)} alt={`题面截图 ${index + 1}`} loading="lazy" />
+      <figcaption>截图 {index + 1} / {images.length}</figcaption>
+    </figure>)}</div>}
     {content.descriptionFormat === 'plain' && content.cases.length > 0 && <><h3>示例</h3><dl className="example"><dt>输入</dt><dd><code>{formatValue(content.mode === 'acm' ? content.cases[0].stdin : content.cases[0].args)}</code></dd><dt>期望输出</dt><dd><code>{formatValue(content.cases[0].expected)}</code></dd></dl></>}
+    {custom && intake?.inputFormat && <section><h3>输入格式</h3><Markdown text={intake.inputFormat} mode="statement" /></section>}
+    {custom && intake?.outputFormat && <section><h3>输出格式</h3><Markdown text={intake.outputFormat} mode="statement" /></section>}
+    {custom && content.cases.length > 0 && <section className="statement-intake-samples"><h3>本地面经样例</h3>{content.cases.map((sample, index) => {
+      const expectedReview = runnableSamples[index]?.expectedReview;
+      return <div className="statement-intake-sample" key={index}><h4>样例 {index + 1}</h4><dl className="example">
+        <dt>输入</dt><dd><code>{(content.mode === 'acm' ? sample.stdin : sample.args) === '' ? '（空字符串）' : formatValue(content.mode === 'acm' ? sample.stdin : sample.args)}</code></dd>
+        <dt>期望输出</dt><dd><code>{sample.expected === undefined ? '未填写' : sample.expected === '' ? '（空字符串）' : formatValue(sample.expected)}</code>
+          {expectedReview && <small className="intake-ai-note">{expectedReview.origin === 'inferred' ? 'AI 推测' : 'AI 摘录'} · {expectedReview.status === 'confirmed' ? '已人工核对' : '待人工核对'}</small>}</dd>
+      </dl></div>;
+    })}</section>}
     {content.constraints.length > 0 && <><h3>边界条件</h3><ul className="constraints">{content.constraints.map((constraint, index) => <li key={index}>{constraint}</li>)}</ul></>}
+    {custom && intake?.sourceText && intake.sourceText !== content.description && <details className="intake-source-text"><summary>原始面经文字</summary><pre>{intake.sourceText}</pre></details>}
     {content.media?.complete === false && <p className="field-help">有 {content.media.missingUrls.length} 张图示尚未缓存，完整题面需要在原站查看。</p>}
   </div>;
 }

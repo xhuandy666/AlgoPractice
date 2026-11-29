@@ -1,16 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
 import { mkdtemp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync, backup as sqliteBackup } from 'node:sqlite';
+import { crc32, deflateSync } from 'node:zlib';
 import { AttachmentService, contentHash } from '../../src/desktop/attachment-service';
 import { BackupService, recoverInterruptedRestore } from '../../src/desktop/backup-service';
 import { isDatabaseCorruption } from '../../src/desktop/startup-errors';
 import { OfficialAiCoach } from '../../src/desktop/official-ai-coach';
+import { draftAssetPath, ProblemAssetService, problemAssetPath } from '../../src/desktop/problem-assets';
+import { previewIntake, type IntakeDraft } from '../../src/shared/interview-intake';
 import { DEFAULT_REMINDER_SETTINGS, REMINDER_SETTINGS_FILE, type BackupManifest, type BackupSnapshot, type BackupServiceOptions } from '../../src/shared/maintenance';
 import type { Attachment } from '../../src/shared/learning';
+import { defaultStressConfig, type StressCounterexample } from '../../src/shared/stress';
+import { APPLICATION_ID, SCHEMA_VERSION } from '../../src/storage/schema';
 import { config } from '../ai/helpers';
 const learning = { dailyReviewBudget: 3, dailyPracticeGoal: 3, timeZone: 'Asia/Shanghai', updatedAt: '2026-09-08T00:00:00.000Z', aiAutoAnalyzeOfficial: false };
 function inspectSnapshot(path: string): BackupSnapshot {
@@ -48,7 +56,9 @@ async function addAttachment(f: Awaited<ReturnType<typeof fixture>>, text: strin
 function unpack(bytes: Buffer) {
   const entries: { name: string; bytes: Buffer }[] = []; let offset = 0;
   while (offset < bytes.length && bytes[offset]) {
-    const name = bytes.toString('ascii', offset, offset + 100).replace(/\0.*$/, ''), size = parseInt(bytes.toString('ascii', offset + 124, offset + 136), 8);
+    const prefix = bytes.toString('ascii', offset + 345, offset + 500).replace(/\0.*$/, '');
+    const leaf = bytes.toString('ascii', offset, offset + 100).replace(/\0.*$/, ''), name = prefix ? `${prefix}/${leaf}` : leaf;
+    const size = parseInt(bytes.toString('ascii', offset + 124, offset + 136), 8);
     entries.push({ name, bytes: Buffer.from(bytes.subarray(offset + 512, offset + 512 + size)) }); offset += 512 + Math.ceil(size / 512) * 512;
   }
   return entries;
@@ -56,14 +66,18 @@ function unpack(bytes: Buffer) {
 function pack(entries: { name: string; bytes: Buffer; type?: string }[]) {
   const chunks: Buffer[] = [];
   for (const entry of entries) {
-    const header = Buffer.alloc(512); header.write(entry.name, 0, 100); header.write('0000600\0', 100); header.write('0000000\0', 108); header.write('0000000\0', 116);
+    const header = Buffer.alloc(512);
+    const split = entry.name.lastIndexOf('/');
+    if (entry.name.length > 100 && split !== -1) { header.write(entry.name.slice(0, split), 345, 155); header.write(entry.name.slice(split + 1), 0, 100); }
+    else header.write(entry.name, 0, 100);
+    header.write('0000600\0', 100); header.write('0000000\0', 108); header.write('0000000\0', 116);
     header.write(entry.bytes.length.toString(8).padStart(11, '0') + '\0', 124); header.write('00000000000\0', 136); header.fill(32, 148, 156); header[156] = (entry.type ?? '0').charCodeAt(0); header.write('ustar\0', 257); header.write('00', 263);
     header.write(header.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, '0') + '\0 ', 148);
     chunks.push(header, entry.bytes, Buffer.alloc((512 - entry.bytes.length % 512) % 512));
   }
   return Buffer.concat([...chunks, Buffer.alloc(1024)]);
 }
-async function transformed(f: Awaited<ReturnType<typeof fixture>>, source: string, change: (entries: ReturnType<typeof unpack>) => void, updateHashes = false) {
+async function transformed(f: { root: string }, source: string, change: (entries: ReturnType<typeof unpack>) => void, updateHashes = false) {
   const entries = unpack(await readFile(source)); change(entries);
   if (updateHashes) {
     const manifest = JSON.parse(entries[0].bytes.toString()) as BackupManifest;
@@ -213,6 +227,196 @@ test('real PracticeStore notes, historical attachments and AI opt-in survive ful
   coach.wake(); await coach.idle(); assert.equal(providerReads, 0); assert.equal(requests, 0); assert.deepEqual(store.listAIRequests(attempt.id), []);
   assert.equal((await attachmentService.read(attachment.hash)).bytes.toString(), '# 保存不变量\n所有历史附件都应可恢复。'); store.integrityCheck();
 });
+
+test('a format 2 schema 11 archive validates its original hashes and references before isolated migration and swap', async t => {
+  const { PracticeStore } = await import('../../src/storage/practice-store');
+  const root = await mkdtemp(join(tmpdir(), 'tilian-schema11-restore-'));
+  const legacy = join(root, 'legacy'), target = join(root, 'target');
+  const oldPath = join(legacy, 'practice.sqlite'), targetPath = join(target, 'practice.sqlite');
+  const oldStore = new PracticeStore(oldPath);
+  let live = new PracticeStore(targetPath);
+  let legacyDatabase: DatabaseSync | undefined;
+  t.after(async () => { legacyDatabase?.close(); oldStore.close(); live.close(); await rm(root, { recursive: true, force: true }); });
+  const legacyAttachment = new AttachmentService({ directory: join(legacy, 'attachments'), getAttachment: hash => oldStore.getAttachment(hash),
+    registerAttachment: attachment => oldStore.registerAttachment(attachment) });
+  const notePath = join(root, 'evidence.md');
+  await writeFile(notePath, '# original');
+  const attachment = await legacyAttachment.addFile(notePath);
+  const note = oldStore.saveNote({ requestId: randomUUID(), kind: 'topic', subjectId: 'arrays', title: 'Old note', markdown: 'Old content', attachmentHashes: [attachment.hash] });
+  const oldProblem = oldStore.upsertProblem({ id: 'original', source: 'local', title: 'Original', mode: 'acm', starter: {}, cases: [], tags: [],
+    description: '', descriptionFormat: 'plain', constraints: [], difficulty: '简单' });
+  oldStore.saveDraft({ problemId: oldProblem.id, language: 'python', code: 'old draft' });
+  oldStore.close();
+  const old = legacyDatabase = new DatabaseSync(oldPath);
+  old.exec(`DROP VIEW problem_solve_evidence; DROP TABLE intake_sample_reviews; DROP TABLE intake_manual_solves; DROP TABLE intake_confirmations; DROP TABLE intake_drafts;
+    DROP TABLE stress_personal_cases; DROP TABLE stress_configs; DROP TABLE stress_counterexamples; DROP TABLE stress_counterexample_receipts; PRAGMA user_version = 11;`);
+  const events: string[] = [];
+  const targetOptions: BackupServiceOptions = { dataDirectory: target, appVersion: '1.0.0', snapshotDatabase: path => live.backupTo(path),
+    inspectSnapshot: PracticeStore.inspectBackupSnapshot, getReminderSettings: () => ({ ...DEFAULT_REMINDER_SETTINGS }), lifecycle: {
+      hasActiveInterview: () => false, enterMaintenance: async () => { events.push('enter'); }, closeDatabase: () => live.close(),
+      openDatabase: () => { live = new PracticeStore(targetPath); live.integrityCheck(); }, clearCredentials: async () => {}, leaveMaintenance: () => {},
+    } };
+  const service = new BackupService(targetOptions);
+  const legacyService = new BackupService({ ...targetOptions, dataDirectory: legacy, appVersion: '0.98.0', snapshotDatabase: path => sqliteBackup(old, path) });
+  live.saveDraft({ problemId: 'latest', language: 'python', code: 'kept until atomic swap' });
+  const original = await legacyService.create();
+  assert.equal(original.manifest.formatVersion, 2);
+  assert.equal(original.manifest.databaseVersion, 11);
+  const invalidHash = await transformed({ root }, original.path, entries => { entries.find(entry => entry.name === 'database.sqlite')!.bytes[100] ^= 1; });
+  const invalidReference = await transformed({ root }, original.path, entries => { entries.splice(entries.findIndex(entry => entry.name.startsWith('attachments/')), 1); }, true);
+  const foreign = await transformed({ root }, original.path, entries => { entries.find(entry => entry.name === 'database.sqlite')!.bytes.writeUInt32BE(APPLICATION_ID + 1, 68); }, true);
+  old.exec('CREATE TABLE stress_counterexamples (legacy_data TEXT)');
+  const migrationFailure = await legacyService.create();
+  assert.equal((await service.inspect(migrationFailure.path)).manifest.databaseVersion, 11);
+  await assert.rejects(service.restore(invalidHash), /校验失败/);
+  await assert.rejects(service.restore(invalidReference), /ENOENT/);
+  await assert.rejects(service.restore(foreign), /Unsupported backup schema version/);
+  await assert.rejects(service.restore(migrationFailure.path), /already exists/);
+  assert.deepEqual(events, []);
+  assert.equal(live.getDraft('latest', 'python')?.code, 'kept until atomic swap');
+  const originalHash = contentHash(await readFile(original.path));
+  const preview = await service.inspect(original.path);
+  const restored = await service.restore(original.path, preview.manifest);
+  assert.equal(restored.manifest.databaseVersion, 11);
+  assert.equal(restored.preRestoreBackup.manifest.databaseVersion, SCHEMA_VERSION);
+  assert.equal(contentHash(await readFile(original.path)), originalHash);
+  assert.equal(live.getDraft(oldProblem.id, 'python')?.code, 'old draft');
+  assert.equal(live.listNoteVersions(note.id)[0]?.markdown, 'Old content');
+  assert.equal(contentHash(await readFile(join(target, 'attachments', attachment.hash))), attachment.hash);
+  assert.deepEqual(live.getStressState(oldProblem.id, 'acm'), { config: null, counterexample: null });
+
+  const key = { problemId: oldProblem.id, answerFormat: 'acm' } as const;
+  const config = { ...defaultStressConfig(), oracleCode: 'print(-1)' };
+  const counterexample: StressCounterexample = { runId: randomUUID(), round: 1, values: [-2, -1], kind: 'different',
+    snapshot: { ...key, problemVersion: oldProblem.version, candidateLanguage: 'python', candidateCode: 'print(0)', config, acmCompare: 'exact' },
+    oracle: { status: 'completed', actual: '-1\n', stdout: '-1\n', stderr: '' }, candidate: { status: 'completed', actual: '0\n', stdout: '0\n', stderr: '' } };
+  live.saveStressConfig({ ...key, expectedRevision: 0, config });
+  live.saveStressCounterexample(counterexample);
+  const upgradedBackup = await service.create();
+  assert.equal(upgradedBackup.manifest.databaseVersion, SCHEMA_VERSION);
+  live.saveStressConfig({ ...key, expectedRevision: 1, config: { ...config, oracleCode: 'print(1)' } });
+  await service.restore(upgradedBackup.path, upgradedBackup.manifest);
+  assert.deepEqual(live.getStressState(oldProblem.id, 'acm'), { config: { revision: 1, config }, counterexample });
+});
+
+function screenshot(color: number): Buffer {
+  const chunk = (name: string, bytes: Buffer) => {
+    const frame = Buffer.alloc(12 + bytes.length);
+    frame.writeUInt32BE(bytes.length); frame.write(name, 4, 4, 'ascii'); bytes.copy(frame, 8);
+    frame.writeUInt32BE(crc32(frame.subarray(4, -4)), frame.length - 4);
+    return frame;
+  };
+  const header = Buffer.alloc(13); header.writeUInt32BE(1); header.writeUInt32BE(1, 4); header[8] = 8; header[9] = 6;
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header),
+    chunk('IDAT', deflateSync(Buffer.from([0, color, 5, 10, 255]))), chunk('IEND', Buffer.alloc(0))]);
+}
+
+test('a real cross-directory restore preserves ordered screenshots, old versions, autosaved draft images and stress history', async t => {
+  const { PracticeStore } = await import('../../src/storage/practice-store');
+  const root = await mkdtemp(join(tmpdir(), 'p3-intake-restore-'));
+  const open = (name: string) => {
+    const directory = join(root, name), path = join(directory, 'practice.sqlite');
+    let store = new PracticeStore(path), maintenance = false;
+    const assets = new ProblemAssetService(directory, bytes => bytes);
+    const service = new BackupService({ dataDirectory: directory, appVersion: '0.98.0', snapshotDatabase: file => store.backupTo(file),
+      inspectSnapshot: PracticeStore.inspectBackupSnapshot, getReminderSettings: () => ({ ...DEFAULT_REMINDER_SETTINGS }), lifecycle: {
+        hasActiveInterview: () => false, enterMaintenance: async () => { maintenance = true; }, closeDatabase: () => store.close(),
+        openDatabase: () => { store = new PracticeStore(path); store.integrityCheck(); }, clearCredentials: async () => {}, leaveMaintenance: () => { maintenance = false; },
+      } });
+    return { directory, assets, service, store: () => store, maintenance: () => maintenance, reopen: () => { store = new PracticeStore(path); } };
+  };
+  const source = open('source'), target = open('target');
+  t.after(async () => { source.store().close(); target.store().close(); await rm(root, { recursive: true, force: true }); });
+  async function confirm(draft: IntakeDraft) {
+    const preview = previewIntake(draft.fields, draft.problemId);
+    assert.equal(preview.canConfirm, true, preview.issues.join(' '));
+    await source.assets.publish(draft.id, draft.problemId, draft.fields.images);
+    return source.store().confirmIntake(draft.id, draft.revision, preview.content);
+  }
+  let draft = source.store().beginIntake();
+  const first = await source.assets.stage(draft.id, screenshot(1)), second = await source.assets.stage(draft.id, screenshot(2));
+  draft = source.store().saveIntake({ ...draft, fields: { ...draft.fields, title: '带图面经', markdown: '输入整数，返回相反数。',
+    images: [second, first], list: { kind: 'new', title: '面经图形题单' }, samples: [{ hasInput: true, input: '4', hasExpected: true, expected: '-4' }] } });
+  const original = await confirm(draft), problemId = original.id;
+  const config = { ...defaultStressConfig(), oracleCode: 'print(-int(input()))' };
+  source.store().saveStressConfig({ problemId, answerFormat: 'acm', expectedRevision: 0, config });
+  const counterexample: StressCounterexample = { runId: randomUUID(), kind: 'different', round: 1, values: [4],
+    input: { stdin: '4\n' }, snapshot: { problemId, answerFormat: 'acm', problemVersion: original.version,
+      candidateLanguage: 'python', candidateCode: 'print(int(input()))', acmCompare: 'exact', config },
+    oracle: { status: 'completed', stdout: '-4\n', stderr: '', actual: '-4\n' }, candidate: { status: 'completed', stdout: '4\n', stderr: '', actual: '4\n' } };
+  source.store().saveStressCounterexample(counterexample);
+  draft = source.store().beginIntake(problemId);
+  const third = await source.assets.stage(draft.id, screenshot(3));
+  draft = source.store().saveIntake({ ...draft, fields: { ...draft.fields, images: [third, first], markdown: '修订后的题面。' } });
+  const revised = await confirm(draft);
+  draft = source.store().beginIntake(problemId);
+  const pending = await source.assets.stage(draft.id, screenshot(4));
+  draft = source.store().saveIntake({ ...draft, fields: { ...draft.fields, images: [first, pending] } });
+  await source.assets.stage(randomUUID(), screenshot(5));
+
+  const backup = await source.service.create();
+  const expectedAssets = [problemAssetPath(problemId, first.hash), problemAssetPath(problemId, second.hash),
+    problemAssetPath(problemId, third.hash), draftAssetPath(draft.id, pending.hash)].sort();
+  assert.deepEqual(backup.manifest.files.map(file => file.path).filter(path => path.startsWith('assets/')), expectedAssets);
+  const targetDraft = target.store().beginIntake();
+  const targetImage = await target.assets.stage(targetDraft.id, screenshot(6));
+  target.store().saveIntake({ ...targetDraft, fields: { ...targetDraft.fields, title: '本机保留', images: [targetImage] } });
+  const assertOriginal = async () => {
+    assert.equal(target.store().getIntakeDraft(targetDraft.id)?.fields.title, '本机保留');
+    assert.equal(contentHash(await target.assets.readDraft(targetDraft.id, targetImage.hash)), targetImage.hash);
+    assert.equal(target.maintenance(), false);
+  };
+  const removed = await transformed({ root }, backup.path, entries => { entries.splice(entries.findIndex(entry => entry.name === expectedAssets[0]), 1); }, true);
+  const damaged = await transformed({ root }, backup.path, entries => { entries.find(entry => entry.name === expectedAssets[0])!.bytes[30] ^= 1; });
+  await assert.rejects(target.service.restore(removed), /ENOENT/); await assertOriginal();
+  await assert.rejects(target.service.restore(damaged), /备份文件校验失败/); await assertOriginal();
+
+  const originalOpen = fs.open;
+  const mock = t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+    const handle = await originalOpen(...args);
+    if (String(args[0]).includes('.restore-journal.json.') && String(args[0]).endsWith('.partial')) {
+      t.mock.method(handle, 'writeFile', async () => { throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); });
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try { await assert.rejects(target.service.restore(backup.path), { code: 'ENOSPC' }); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  await assertOriginal();
+  assert.ok(!(await readdir(target.directory)).some(name => name.startsWith('.restore-')));
+
+  target.store().close();
+  const moduleUrl = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import { join } from 'node:path';
+    import { PracticeStore } from ${moduleUrl('../../src/storage/practice-store.ts')};
+    import { BackupService } from ${moduleUrl('../../src/desktop/backup-service.ts')};
+    import { DEFAULT_REMINDER_SETTINGS } from ${moduleUrl('../../src/shared/maintenance.ts')};
+    const [dir, archive] = process.argv.slice(1), store = new PracticeStore(join(dir, 'practice.sqlite'));
+    const service = new BackupService({dataDirectory:dir,appVersion:'0.98.0',snapshotDatabase:f=>store.backupTo(f),
+      inspectSnapshot:PracticeStore.inspectBackupSnapshot,getReminderSettings:()=>({...DEFAULT_REMINDER_SETTINGS}),lifecycle:{
+        hasActiveInterview:()=>false,enterMaintenance:async()=>{},closeDatabase:()=>store.close(),
+        openDatabase:()=>process.kill(process.pid,'SIGKILL'),clearCredentials:async()=>{},leaveMaintenance:()=>{}}});
+    await service.restore(archive);`, target.directory, backup.path], { encoding: 'utf8', timeout: 15_000 });
+  assert.ifError(child.error);
+  if (process.platform === 'win32') assert.ok(Number.isInteger(child.status) && child.status !== 0, child.stderr);
+  else assert.equal(child.signal, 'SIGKILL', child.stderr);
+  assert.equal(contentHash(await target.assets.readProblem(problemId, first.hash)), first.hash, 'the new asset tree was already in place');
+  assert.deepEqual(await recoverInterruptedRestore(target.directory), { recovered: true, outcome: 'rolled-back' });
+  target.reopen();
+  await assertOriginal();
+
+  await target.service.restore(backup.path, backup.manifest);
+  assert.deepEqual(target.store().getProblem(problemId, original.version)?.content.intake?.images, [second, first]);
+  assert.deepEqual(target.store().getProblem(problemId, revised.version)?.content.intake?.images, [third, first]);
+  assert.deepEqual(target.store().getIntakeDraft(draft.id)?.fields.images, [first, pending]);
+  assert.ok(target.store().listLists().some(list => list.items.some(item => item.problemId === problemId)));
+  assert.deepEqual(target.store().getStressState(problemId, 'acm'), { config: { revision: 1, config }, counterexample });
+  for (const file of backup.manifest.files.filter(file => file.path.startsWith('assets/'))) {
+    assert.equal(contentHash(await readFile(join(target.directory, file.path))), file.sha256);
+  }
+});
+
 test('non-secret AI provider preferences restore atomically while key fields and credential-bearing URLs are refused', async t => {
   const f = await fixture(t);
   const provider = { id: 'test-provider', baseUrl: 'https://example.com/v1', model: 'model-a', temperature: 0.2, maxOutputTokens: 2048, timeoutMs: 60000, jsonMode: false, includeUsage: true };

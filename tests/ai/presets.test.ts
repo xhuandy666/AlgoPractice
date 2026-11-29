@@ -6,7 +6,7 @@ import { config, context, input } from './helpers.ts';
 
 test('Documented China presets expose only public editable config, with independent configuration identities', () => {
   const expected = [
-    ['deepseek-cn', 'https://api.deepseek.com/chat/completions', 'deepseek-v4-flash'],
+    ['deepseek-cn', 'https://api.deepseek.com/chat/completions', 'deepseek-flash'],
     ['glm-cn', 'https://open.bigmodel.cn/api/paas/v4/chat/completions', 'glm-4.7-flash'],
     ['qwen-cn', 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', 'qwen-flash'],
   ];
@@ -19,7 +19,8 @@ test('Documented China presets expose only public editable config, with independ
     assert.equal(first.maxOutputTokens, 4096); assert.equal(second.id, 'config-b');
     first.model = 'user-chosen-model'; assert.equal(second.model, model);
     assert.ok(!Object.keys(first).some(key => /key|secret|token$/i.test(key)));
-    assert.equal(AI_PROVIDER_PRESETS.find(preset => preset.id === id)?.verifiedAt, '2026-09-09');
+    assert.equal(first.vision, id === 'deepseek-cn' ? 'supported' : undefined);
+    assert.equal(AI_PROVIDER_PRESETS.find(preset => preset.id === id)?.verifiedAt, id === 'deepseek-cn' ? '2026-11-29' : '2026-09-09');
   }
   assert.throws(() => createAiProviderPreset('unknown', 'config-a'));
   assert.throws(() => createAiProviderPreset('qwen-cn', ''));
@@ -42,6 +43,8 @@ test('Explicit compatibility participates in cache identity without inferring it
   }
   const sameHost = normalizeProviderConfig({ ...old, baseUrl: 'https://api.deepseek.com', model: 'deepseek-v4-flash' });
   assert.ok(!Object.hasOwn(sameHost, 'compatibility'));
+  assert.ok(!Object.hasOwn(sameHost, 'vision'));
+  assert.equal(requestHash(buildRequestSnapshot(request, source, { ...old, vision: 'supported' })), hash);
 });
 test('Provider-specific options remain an allowlist, including GLM documented temperature bounds', () => {
   for (const compatibility of ['', 'untrusted-provider', ['qwen'], { toString: () => 'glm' }, true, null]) {

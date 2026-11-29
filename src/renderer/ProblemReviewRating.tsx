@@ -16,7 +16,7 @@ export const problemRatings = [
   { value: 4 as const, title: '轻松', hint: '无需提示，轻松完成并能解释关键点' },
 ];
 export type ProblemReviewRatingMode = { kind: 'official'; opportunity: ReviewOpportunity }
-  | { kind: 'manual'; attemptId?: string } | { kind: 'correction'; event: ProblemReviewEvent };
+  | { kind: 'manual'; attemptId?: string; sampleRunId?: string } | { kind: 'correction'; event: ProblemReviewEvent };
 export interface ProblemReviewRatingProps {
   api: DesktopBridge | undefined; problem: { id: string; title: string }; mode: ProblemReviewRatingMode;
   onSaved: (result: ProblemReviewResult) => void | Promise<void>; onDismiss: () => void | Promise<void>;
@@ -35,7 +35,8 @@ export function ProblemReviewRating({ api, problem, mode, onSaved, onDismiss, on
   const inFlight = useRef<Promise<void> | null>(null);
   const editVersion = useRef(0), savedVersion = useRef(0), sent = useRef(false), resolved = useRef(false);
   const callbacks = useRef({ onSaved, onDismiss, onError }); callbacks.current = { onSaved, onDismiss, onError };
-  const sourceId = mode.kind === 'official' ? mode.opportunity.id : mode.kind === 'correction' ? mode.event.id : problem.id;
+  const sampleRunId = mode.kind === 'manual' ? mode.sampleRunId : undefined;
+  const sourceId = mode.kind === 'official' ? mode.opportunity.id : mode.kind === 'correction' ? mode.event.id : sampleRunId ? `${problem.id}:intake:${sampleRunId}` : problem.id;
   const key = reviewDraftKey(mode.kind, sourceId);
   const [rating, setRating] = useState<ReviewRating | null>(null), [loading, setLoading] = useState(true), [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false), [locked, setLocked] = useState(false), [failure, setFailure] = useState('');
@@ -210,7 +211,8 @@ export function ProblemReviewRating({ api, problem, mode, onSaved, onDismiss, on
       if (!value) throw new Error('请先选择本次自评。');
       const result = mode.kind === 'official' ? await api.submitReviewOpportunity({ requestId: requestId.current, opportunityId: mode.opportunity.id, rating: value })
         : mode.kind === 'correction' ? await api.correctProblemReview({ requestId: requestId.current, eventId: mode.event.id, rating: value })
-          : await api.recordProblemReview({ requestId: requestId.current, problemId: problem.id, rating: value, ...(mode.attemptId ? { attemptId: mode.attemptId } : {}) });
+          : sampleRunId ? await api.assessIntakeSamples(sampleRunId, requestId.current, value)
+            : await api.recordProblemReview({ requestId: requestId.current, problemId: problem.id, rating: value, ...(mode.attemptId ? { attemptId: mode.attemptId } : {}) });
       await acceptResult(result);
       if (mode.kind !== 'correction') { celebrate({ kind: 'review' }); rewardActivity(); void checkReviewsCleared(api).catch(() => {}); }
     } catch (error) {
@@ -262,7 +264,7 @@ export function ProblemReviewRating({ api, problem, mode, onSaved, onDismiss, on
     if (event.nativeEvent.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement) return;
     if (/^[1-4]$/.test(event.key)) { event.preventDefault(); choose(Number(event.key) as ReviewRating); }
   }}>
-    <header className="problem-rating-header"><div><p className="problem-rating-eyebrow">{mode.kind === 'official' ? '力扣官方 AC' : mode.kind === 'correction' ? '评分更正' : '主动自评'}</p><h2 id={headingId}>{saved ? '自评已记录' : title}</h2><p className="problem-rating-subject">{problem.title}</p></div><button type="button" className="problem-rating-close" aria-label="关闭自评" disabled={busy || frozen} onClick={() => { void dismiss(); }}>×</button></header>
+    <header className="problem-rating-header"><div><p className="problem-rating-eyebrow">{mode.kind === 'official' ? '力扣官方 AC' : mode.kind === 'correction' ? '评分更正' : sampleRunId ? '本地面经样例' : '主动自评'}</p><h2 id={headingId}>{saved ? '自评已记录' : title}</h2><p className="problem-rating-subject">{problem.title}</p></div><button type="button" className="problem-rating-close" aria-label="关闭自评" disabled={busy || frozen} onClick={() => { void dismiss(); }}>×</button></header>
     <div className="problem-rating-body">
       <p id={descriptionId} className="problem-rating-context">{saved ? <>学习日 <strong>{saved.event.learningDate}</strong>（{saved.event.timeZone}）</> : mode.kind === 'official' ? <>{learningDate && <>学习日 <strong>{learningDate}</strong>（{zone}） · </>}通过确认于 {timeLabel(mode.opportunity.acceptedAt, mode.opportunity.timeZone)}</> : mode.kind === 'correction' ? <>修改 {mode.event.learningDate}（{mode.event.timeZone}）的评分，原记录仍保留。</> : context?.submittedAt ? <>正在核对学习日 <strong>{context.learningDate}</strong>（{context.timeZone}）的原请求。</> : <>记录今天的回忆或重做。{learningDate && <>学习日 {learningDate}（{zone}）</>}</>}</p>
       {source?.sourceDeleted && <p className="problem-rating-warning">来源档案已删除，无法查看代码；来源与记录时间仍保留。</p>}

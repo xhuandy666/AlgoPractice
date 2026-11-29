@@ -1,13 +1,14 @@
-// The complete database schema of this lineage. A new database is created from this one script in a single transaction.
-// There are no migrations: this version does not read databases of earlier versions (0.x), which keep their own folder.
-// Derived from the composed v1–v10 migrations without the columns, values and tables only 0.x data needed; every
-// later change edits this script and, once released, adds a migration of this lineage.
+// New databases are created in a single transaction. The lineage starts at schema 11.
+// Databases from earlier versions have a different lineage and keep their own folder.
 
 /** Header marker of this lineage ("TLN1"). Databases of earlier versions carry 0 and are refused, whatever their version. */
 export const APPLICATION_ID = 0x544c4e31;
-export const SCHEMA_VERSION = 11;
+export const PREVIOUS_SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 14;
+export const isUpgradeableSchema = (version: unknown): version is 11 | 12 | 13 =>
+  version === 11 || version === 12 || version === 13;
 
-export const SCHEMA = `
+export const SCHEMA_V11 = `
 -- problems
 CREATE TABLE problems (id TEXT PRIMARY KEY NOT NULL) STRICT;
 
@@ -623,3 +624,112 @@ END;
 CREATE TRIGGER immutable_attempt_format BEFORE UPDATE OF answer_format, spec_version ON attempts
 BEGIN SELECT RAISE(ABORT, 'attempt format is immutable'); END;
 `;
+
+export const MIGRATE_V11_TO_V12 = `
+CREATE TABLE stress_configs (
+  problem_id TEXT NOT NULL REFERENCES problems(id),
+  answer_format TEXT NOT NULL CHECK(answer_format IN ('function', 'acm')),
+  revision INTEGER NOT NULL CHECK(revision > 0),
+  config_json TEXT NOT NULL CHECK(json_valid(config_json)),
+  PRIMARY KEY(problem_id, answer_format)
+) STRICT;
+
+CREATE TABLE stress_counterexample_receipts (
+  run_id TEXT PRIMARY KEY NOT NULL,
+  snapshot_hash TEXT NOT NULL CHECK(length(snapshot_hash) = 64)
+) STRICT;
+
+CREATE TABLE stress_counterexamples (
+  problem_id TEXT NOT NULL,
+  answer_format TEXT NOT NULL CHECK(answer_format IN ('function', 'acm')),
+  problem_version TEXT NOT NULL,
+  run_id TEXT NOT NULL UNIQUE REFERENCES stress_counterexample_receipts(run_id),
+  counterexample_json TEXT NOT NULL CHECK(json_valid(counterexample_json)),
+  PRIMARY KEY(problem_id, answer_format),
+  FOREIGN KEY(problem_id, problem_version) REFERENCES problem_versions(problem_id, version)
+) STRICT;
+`;
+
+export const MIGRATE_V12_TO_V13 = `
+CREATE TABLE stress_personal_cases (
+  id TEXT PRIMARY KEY NOT NULL,
+  problem_id TEXT NOT NULL,
+  problem_version TEXT NOT NULL,
+  answer_format TEXT NOT NULL CHECK(answer_format IN ('function','acm')),
+  case_json TEXT NOT NULL CHECK(json_valid(case_json)),
+  FOREIGN KEY(problem_id, problem_version) REFERENCES problem_versions(problem_id, version)
+) STRICT;
+CREATE INDEX stress_personal_by_problem ON stress_personal_cases(problem_id, answer_format);
+`;
+
+export const MIGRATE_V13_TO_V14 = `
+CREATE TABLE intake_drafts (
+  id TEXT PRIMARY KEY NOT NULL,
+  problem_id TEXT NOT NULL,
+  base_version TEXT,
+  revision INTEGER NOT NULL CHECK(revision > 0),
+  fields_json TEXT NOT NULL CHECK(json_valid(fields_json) AND json_type(fields_json) = 'object'),
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(problem_id, base_version) REFERENCES problem_versions(problem_id, version)
+) STRICT;
+CREATE UNIQUE INDEX intake_draft_by_problem ON intake_drafts(problem_id) WHERE base_version IS NOT NULL;
+CREATE UNIQUE INDEX intake_new_draft ON intake_drafts((1)) WHERE base_version IS NULL;
+
+CREATE TABLE intake_confirmations (
+  draft_id TEXT PRIMARY KEY NOT NULL,
+  revision INTEGER NOT NULL CHECK(revision > 0),
+  problem_id TEXT NOT NULL,
+  problem_version TEXT NOT NULL,
+  confirmed_at TEXT NOT NULL,
+  FOREIGN KEY(problem_id, problem_version) REFERENCES problem_versions(problem_id, version)
+) STRICT;
+
+CREATE TABLE intake_manual_solves (
+  problem_id TEXT PRIMARY KEY NOT NULL,
+  problem_version TEXT NOT NULL,
+  attempt_id TEXT NOT NULL REFERENCES attempts(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
+  confirmed_at TEXT NOT NULL,
+  FOREIGN KEY(problem_id, problem_version) REFERENCES problem_versions(problem_id, version)
+) STRICT;
+CREATE INDEX intake_manual_solve_by_attempt ON intake_manual_solves(attempt_id, confirmed_at);
+
+CREATE TABLE intake_sample_reviews (
+  event_id TEXT PRIMARY KEY NOT NULL REFERENCES problem_review_events(id),
+  problem_id TEXT NOT NULL,
+  problem_version TEXT NOT NULL,
+  run_id TEXT NOT NULL UNIQUE,
+  expected_passed INTEGER NOT NULL CHECK(expected_passed > 0),
+  FOREIGN KEY(problem_id, problem_version) REFERENCES problem_versions(problem_id, version)
+) STRICT;
+
+CREATE VIEW problem_solve_evidence AS
+  SELECT a.problem_id, a.id AS attempt_id, r.created_at AS observed_at,
+    CASE WHEN json_extract(v.snapshot_json, '$.source') = 'custom_interview' THEN 'intake-samples' ELSE 'local-samples' END AS source
+  FROM runs r JOIN attempts a ON a.id = r.attempt_id
+    JOIN problem_versions v ON v.problem_id = a.problem_id AND v.version = a.problem_version
+  WHERE r.status = 'passed' AND r.expected_output_source = 'native-samples'
+    AND (json_extract(v.snapshot_json, '$.source') IS NOT 'custom_interview'
+      OR json_extract(r.test_snapshot_json, '$.interviewSupplement') IS NOT 1)
+  UNION ALL
+  SELECT a.problem_id, a.id, s.finished_at, 'official'
+  FROM official_submissions s JOIN attempts a ON a.id = s.attempt_id
+  WHERE s.status = 'completed' AND json_extract(s.result_json, '$.status') = 'accepted'
+  UNION ALL
+  SELECT problem_id, attempt_id, confirmed_at, 'intake-manual' FROM intake_manual_solves;
+
+ALTER TABLE stress_counterexamples RENAME TO stress_counterexamples_v13;
+CREATE TABLE stress_counterexamples (
+  problem_id TEXT NOT NULL,
+  answer_format TEXT NOT NULL CHECK(answer_format IN ('function', 'acm')),
+  problem_version TEXT NOT NULL,
+  run_id TEXT NOT NULL UNIQUE REFERENCES stress_counterexample_receipts(run_id),
+  counterexample_json TEXT NOT NULL CHECK(json_valid(counterexample_json)),
+  PRIMARY KEY(problem_id, answer_format, problem_version),
+  FOREIGN KEY(problem_id, problem_version) REFERENCES problem_versions(problem_id, version)
+) STRICT;
+INSERT INTO stress_counterexamples SELECT * FROM stress_counterexamples_v13;
+DROP TABLE stress_counterexamples_v13;
+`;
+
+export const SCHEMA = SCHEMA_V11 + MIGRATE_V11_TO_V12 + MIGRATE_V12_TO_V13 + MIGRATE_V13_TO_V14;

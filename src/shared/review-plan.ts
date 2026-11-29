@@ -15,6 +15,7 @@ export interface ProblemReviewEvent {
   learningDate: string; timeZone: string; correctsEventId: string | null;
   algorithmVersion: string; attemptId: string | null; opportunityId: string | null;
   sourceDeleted: boolean; isInitialAssessment: boolean;
+  intakeEvidence?: { runId: string; problemVersion: string; expectedPassed: number };
 }
 export interface ReviewOpportunity {
   id: string; planId: string | null; problemId: string; learningDate: string; timeZone: string;

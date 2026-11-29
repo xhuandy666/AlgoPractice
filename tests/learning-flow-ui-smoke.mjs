@@ -192,7 +192,7 @@ try {
   await page.evaluate(list => window.fixture.interview([list]), list);
   const scope = page.getByLabel('题目范围', { exact: true });
   await scope.waitFor(); assert.deepEqual(await scope.locator('option').allTextContents(), ['全部题库', '面试经典 · 4 题']);
-  await page.getByText('想用一张力扣题单组卷？先导入题单，再回到这里选择它。').waitFor();
+  await page.getByText('可选用已导入或自行建立的题单。').waitFor();
   await page.locator('.interview-scope').getByRole('button', { name: '导入题单', exact: true }).click(); assert.deepEqual((await calls('navigate')).at(-1), ['navigate', 'sources']);
   await scope.selectOption('list-a'); await page.getByText('只从这张题单里抽题，数量不够时不会用其他题目补。').waitFor();
   await page.getByRole('button', { name: '检查本场题池', exact: true }).click();

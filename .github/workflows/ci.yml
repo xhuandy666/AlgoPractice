@@ -17,7 +17,7 @@ jobs:
   check:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -26,15 +26,19 @@ jobs:
             target: macOS Apple Silicon
             architecture: arm64
             bundle-directory: mac-arm64
+            packaged-app: release/mac-arm64/题炼.app/Contents/MacOS/题炼
           - os: macos-15-intel
             target: macOS Intel
             architecture: x64
             bundle-directory: mac
+            packaged-app: release/mac/题炼.app/Contents/MacOS/题炼
           - os: windows-2022
             target: Windows x64
+            packaged-app: release/win-unpacked/题炼.exe
     env:
       ALGOPRACTICE_RUNTIME_DIR: ${{ github.workspace }}/.runtime
       ALGOPRACTICE_NATIVE_TEST_ROOT: ${{ github.workspace }}/.runtime
+      ALGOPRACTICE_STRESS_TEST_ROOT: ${{ github.workspace }}/.runtime
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -50,6 +54,8 @@ jobs:
         run: node --test tests/runner/windows-job.test.ts
       - name: Install and prewarm all four managed language environments
         run: npm run runtime:install
+      - name: Measure two 100-round warm differential runs
+        run: node --import tsx tests/stress-warm-run.mts
       - name: Check types
         run: npm run typecheck
       - name: Test
@@ -78,6 +84,14 @@ jobs:
         run: npm run test:acm
       - name: Check Hot100 import and restart with isolated synthetic content
         run: npm run test:hot100
+      - name: Install Playwright Chromium headless shell
+        run: npx playwright install chromium --only-shell
+      - name: Check differential workbench controls with isolated renderer fixtures
+        run: node --import tsx tests/stress-workbench-ui-smoke.mjs
+      - name: Check AI intake consent, missing credentials and cancellation with offline fixtures
+        env:
+          ALGOPRACTICE_AI_EVIDENCE: ${{ github.workspace }}/evidence/v1
+        run: node tests/intake-ai-ui-smoke.mjs
       - name: Package macOS installer and portable archive
         if: runner.os == 'macOS'
         # No credentials means ad-hoc signing and verified installer fallback. PRs never receive signing credentials.
@@ -98,12 +112,12 @@ jobs:
       - name: Launch packaged macOS desktop
         if: runner.os == 'macOS'
         env:
-          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/release/${{ matrix.bundle-directory }}/题炼.app/Contents/MacOS/题炼
+          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/${{ matrix.packaged-app }}
         run: npm run test:desktop
       - name: Check packaged macOS update discovery and installer handoff
         if: runner.os == 'macOS'
         env:
-          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/release/${{ matrix.bundle-directory }}/题炼.app/Contents/MacOS/题炼
+          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/${{ matrix.packaged-app }}
         run: npm run test:updates
       - name: Upload verified macOS packages
         if: runner.os == 'macOS'
@@ -129,12 +143,12 @@ jobs:
       - name: Launch packaged Windows desktop
         if: runner.os == 'Windows'
         env:
-          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/release/win-unpacked/题炼.exe
+          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/${{ matrix.packaged-app }}
         run: npm run test:desktop
       - name: Check packaged Windows update discovery and installer handoff
         if: runner.os == 'Windows'
         env:
-          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/release/win-unpacked/题炼.exe
+          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/${{ matrix.packaged-app }}
         run: npm run test:updates
       - name: Upload verified Windows packages
         if: runner.os == 'Windows'
@@ -149,4 +163,45 @@ jobs:
             dist/build-info.json
           if-no-files-found: error
           compression-level: 0
+          retention-days: 7
+      - name: Exercise differential debugging and restore while running in the packaged workbench
+        env:
+          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/${{ matrix.packaged-app }}
+          ALGOPRACTICE_STRESS_REPORT: ${{ github.workspace }}/evidence/v1/stress-workbench.json
+        run: npm run test:stress
+      - name: Exercise Python and Node generators and verify process cleanup on cancel
+        env:
+          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/${{ matrix.packaged-app }}
+          ALGOPRACTICE_STAGE2_REPORT: ${{ github.workspace }}/evidence/v1/stress-process.json
+        run: node --import tsx tests/stress-stage2-process-smoke.mjs
+      - name: Verify 20 reductions each for arrays and strings and record timings
+        env:
+          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/${{ matrix.packaged-app }}
+          ALGOPRACTICE_STRESS_SHRINK_REPORT: ${{ github.workspace }}/evidence/v1/stress-shrink.json
+          ALGOPRACTICE_STRESS_SHRINK_TIMING_REPORT_ONLY: '1'
+        run: npm run test:stress:shrink
+      - name: Exercise manual interview intake, screenshot assets, and backup restoration
+        env:
+          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/${{ matrix.packaged-app }}
+          ALGOPRACTICE_INTAKE_EVIDENCE: ${{ github.workspace }}/evidence/v1/intake
+        run: node --import tsx tests/intake-desktop-smoke.mjs
+      - name: Exercise packaged intake and differential AI with a local provider and backup round trip
+        env:
+          ALGOPRACTICE_PACKAGED_APP: ${{ github.workspace }}/${{ matrix.packaged-app }}
+          ALGOPRACTICE_AI_EVIDENCE: ${{ github.workspace }}/evidence/v1
+        run: npm run test:authoring
+      - name: Upgrade the installed Windows app from v0.98.0 and check its first launch
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        env:
+          TILIAN_UPGRADE_RUNNER: ${{ runner.environment }}
+        run: node tests/windows-upgrade-desktop-smoke.mjs
+      - name: Upload v1 acceptance reports
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: v1-acceptance-${{ matrix.os }}-${{ github.sha }}
+          path: |
+            evidence/v1/**/*.json
+            evidence/windows-upgrade.json
+          if-no-files-found: warn
           retention-days: 7

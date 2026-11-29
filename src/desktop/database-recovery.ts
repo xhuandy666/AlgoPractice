@@ -51,7 +51,7 @@ export interface OpenWithRecoveryOptions<T> {
   dataDirectory: string; appVersion: string;
   inspectSnapshot(path: string): BackupSnapshot | Promise<BackupSnapshot>;
   /** Opens the store and runs the startup steps that read it; closes what it opened before throwing. */
-  open(): T;
+  open(): T | Promise<T>;
   close(store: T): void;
   /** Shows the prompt and returns the index of the chosen button. */
   ask(prompt: DamagedDatabasePrompt): Promise<number>;
@@ -69,7 +69,7 @@ export async function openWithRecovery<T>(options: OpenWithRecoveryOptions<T>): 
     const checked = checkDatabaseFile(databasePath);
     options.log('database.integrity-checked', { result: checked.verdict });
     if (checked.verdict === 'ok' || checked.verdict === 'missing') clearIntegrityCheckRequest(dataDirectory);
-    if (checked.verdict === 'corrupt') { damage = checked.error; canOpen = true; }
+    if (checked.verdict === 'corrupt') { damage = checked.error; canOpen = !checked.upgradeRequired; }
   }
   if (damage === null) {
     // A damaged header is caught read-only, before the read-write open that would delete the file's -wal on close.
@@ -77,7 +77,7 @@ export async function openWithRecovery<T>(options: OpenWithRecoveryOptions<T>): 
     if (probe.verdict === 'corrupt') damage = probe.error;
   }
   if (damage === null) {
-    try { return { store: options.open() }; }
+    try { return { store: await options.open() }; }
     catch (error) {
       // A failed copy, snapshot or check elsewhere must never get a healthy file replaced: the live file decides.
       if (!isDatabaseCorruption(error) || checkDatabaseFile(databasePath).verdict !== 'corrupt') throw error;
@@ -89,7 +89,7 @@ export async function openWithRecovery<T>(options: OpenWithRecoveryOptions<T>): 
   const lifecycle: RestoreLifecycle = {
     hasActiveInterview: () => false, enterMaintenance: async () => {}, clearCredentials: async () => {}, leaveMaintenance: () => {},
     closeDatabase: () => { if (opened !== undefined) { const store = opened; opened = undefined; options.close(store); } },
-    openDatabase: () => { opened = options.open(); },
+    openDatabase: async () => { opened = await options.open(); },
   };
   const backups = new BackupService({ dataDirectory, appVersion: options.appVersion, inspectSnapshot: options.inspectSnapshot, lifecycle, now: options.now,
     snapshotDatabase: () => Promise.reject(new Error('损坏的数据库不能再备份。')), getReminderSettings: () => { throw new Error('启动恢复不创建新备份。'); } });
@@ -100,7 +100,7 @@ export async function openWithRecovery<T>(options: OpenWithRecoveryOptions<T>): 
   options.log('database.recovery-choice', { result: action });
   if (action === 'quit') return { quit: true };
   // The request stays: the next start checks again and asks again while the file is damaged.
-  if (action === 'open') return { store: options.open() };
+  if (action === 'open') return { store: await options.open() };
   const restored = await backups.recoverDamaged(backup!.path, backup!.manifest, keptDirectory);
   if (opened === undefined) throw new Error('恢复后的数据库未能打开。');
   clearIntegrityCheckRequest(dataDirectory);

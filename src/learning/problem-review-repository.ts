@@ -107,12 +107,15 @@ export class ProblemReviewRepository {
   private event(row: Row): ProblemReviewEvent {
     const originalId = row.kind === 'correction' ? String(row.corrects_event_id) : String(row.id);
     const effective = this.db.prepare('SELECT effective_rating,is_initial FROM problem_review_effective_events WHERE id=?').get(originalId) as Row | undefined;
+    const intake = this.db.prepare('SELECT run_id,problem_version,expected_passed FROM intake_sample_reviews WHERE event_id=?').get(originalId);
     return { id: String(row.id), requestId: String(row.request_id), planId: String(row.plan_id), problemId: String(row.problem_id),
       kind: row.kind as ProblemReviewEvent['kind'], source: row.source as ProblemReviewEvent['source'], rating: Number(row.rating) as ReviewRating,
       effectiveRating: Number(effective?.effective_rating ?? row.rating) as ReviewRating, observedAt: String(row.observed_at), createdAt: String(row.created_at),
       learningDate: String(row.learning_date), timeZone: String(row.time_zone), correctsEventId: row.corrects_event_id as string | null,
       algorithmVersion: String(row.algorithm_version), attemptId: row.attempt_id as string | null, opportunityId: row.opportunity_id as string | null,
-      sourceDeleted: row.source_deleted === 1, isInitialAssessment: row.kind === 'review' && effective?.is_initial === 1 };
+      sourceDeleted: row.source_deleted === 1, isInitialAssessment: row.kind === 'review' && effective?.is_initial === 1,
+      ...(intake ? { intakeEvidence: { runId: String(intake.run_id), problemVersion: String(intake.problem_version),
+        expectedPassed: Number(intake.expected_passed) } } : {}) };
   }
   getProblemReviewEvent(id: string): ProblemReviewEvent | undefined {
     const row = this.db.prepare('SELECT * FROM problem_review_events WHERE id=?').get(id) as Row | undefined;

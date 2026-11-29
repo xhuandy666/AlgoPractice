@@ -11,7 +11,7 @@ export interface PracticeTarget { id: string; language: Language; scope: string;
 const targetKey = (target: PracticeTarget) => `${target.id}:${target.language}:${target.scope}:${target.answerFormat ?? 'preferred'}`;
 export function usePractice(api: DesktopBridge | undefined, onError: (error: string) => void) {
   // A new launch continues with the remembered language and problem instead of the Python sample.
-  const [target, setTarget] = useState<PracticeTarget>(() => { const memory = readPracticeMemory(); return { id: memory.problemId ?? SAMPLE_PROBLEM_ID, language: memory.language, scope: 'practice' }; });
+  const [target, setTarget] = useState<PracticeTarget>(() => { const memory = readPracticeMemory(); return { id: memory.problemId ?? SAMPLE_PROBLEM_ID, language: memory.language, scope: memory.intake?.scope ?? 'practice', answerFormat: memory.intake?.answerFormat }; });
   const restored = useRef(target.id !== SAMPLE_PROBLEM_ID);
   const key = targetKey(target);
   const [workspace, setWorkspace] = useState<WorkspaceData | null>(null);

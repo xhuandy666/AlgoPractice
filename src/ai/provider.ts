@@ -1,15 +1,20 @@
 import type { AiMessage, AiProviderConfig, AiUsage } from '../shared/ai.ts';
+import { MAX_PROBLEM_IMAGE_BYTES } from '../shared/intake-image-limits.ts';
 import { completionEndpoint, normalizeProviderConfig } from './canonical.ts';
 import { AiServiceError, checkAbort, withAbort } from './errors.ts';
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const MAX_CONTENT_CHARS = 128 * 1024;
 const MAX_REQUEST_BYTES = 128 * 1024;
+// PNG input is bounded separately from the shared text budget, including base64 and JSON overhead.
+const MAX_VISION_REQUEST_BYTES = 3 * Math.ceil(MAX_PROBLEM_IMAGE_BYTES / 3) * 4 + MAX_REQUEST_BYTES;
 export interface ProviderCompletion { content: string; streaming: boolean; usage: AiUsage | null; model: string | null; }
-export interface ChatCompletionOptions {
-  config: AiProviderConfig; key: string; messages: AiMessage[]; signal: AbortSignal;
+type VisionPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
+export type ProviderVisionMessage = AiMessage | { role: 'user'; content: readonly VisionPart[] };
+export type ChatCompletionOptions = {
+  config: AiProviderConfig; key: string; signal: AbortSignal;
   onProgress?: (receivedBytes: number) => void; fetchImpl?: typeof fetch;
-}
+} & ({ messages: readonly AiMessage[]; media?: never } | { messages: readonly ProviderVisionMessage[]; media: 'vision' });
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 function usage(value: unknown): AiUsage | null {
   if (!record(value)) return null;
@@ -39,7 +44,8 @@ export async function chatCompletion(options: ChatCompletionOptions): Promise<Pr
     ...(config.compatibility === 'qwen' ? { enable_thinking: false } : {}),
     ...(config.jsonMode ? { response_format: { type: 'json_object' } } : {}), ...(config.includeUsage ? { stream_options: { include_usage: true } } : {}) });
   // Bound the bytes actually sent, including the possible repair prompt and JSON escaping.
-  if (Buffer.byteLength(body, 'utf8') > MAX_REQUEST_BYTES) throw new AiServiceError('INVALID_REQUEST');
+  const maxRequestBytes = options.media === 'vision' ? MAX_VISION_REQUEST_BYTES : MAX_REQUEST_BYTES;
+  if (Buffer.byteLength(body, 'utf8') > maxRequestBytes) throw new AiServiceError('INVALID_REQUEST');
   let response: Response;
   try {
     response = await withAbort((options.fetchImpl ?? fetch)(completionEndpoint(config), {
@@ -49,12 +55,12 @@ export async function chatCompletion(options: ChatCompletionOptions): Promise<Pr
     }), signal, late => { void late.body?.cancel().catch(() => {}); });
   } catch (error) { checkAbort(signal); if (error instanceof AiServiceError) throw error; throw new AiServiceError('NETWORK'); }
   checkAbort(signal);
-  if (!response.ok) { await response.body?.cancel().catch(() => {}); throw httpError(response); }
+  if (!response.ok) { void response.body?.cancel().catch(() => {}); throw httpError(response); }
   if (!response.body) throw new AiServiceError('UNSUPPORTED_RESPONSE');
-  if (Number(response.headers.get('content-length')) > MAX_RESPONSE_BYTES) { await response.body.cancel().catch(() => {}); throw new AiServiceError('RESPONSE_TOO_LARGE'); }
+  if (Number(response.headers.get('content-length')) > MAX_RESPONSE_BYTES) { void response.body.cancel().catch(() => {}); throw new AiServiceError('RESPONSE_TOO_LARGE'); }
   const contentType = response.headers.get('content-type') ?? '';
   const streaming = /^text\/event-stream\b/i.test(contentType);
-  if (!streaming && !/^application\/(?:[a-z0-9.+-]+\+)?json\b/i.test(contentType)) { await response.body.cancel().catch(() => {}); throw new AiServiceError('UNSUPPORTED_RESPONSE'); }
+  if (!streaming && !/^application\/(?:[a-z0-9.+-]+\+)?json\b/i.test(contentType)) { void response.body.cancel().catch(() => {}); throw new AiServiceError('UNSUPPORTED_RESPONSE'); }
   const reader = response.body.getReader(), decoder = new TextDecoder('utf-8', { fatal: true });
   let bytes = 0, buffer = '', dataLines: string[] = [], content = '', tokens: AiUsage | null = null, model: string | null = null;
   let done = false, finished = false, sawChoice = false;
@@ -104,5 +110,5 @@ export async function chatCompletion(options: ChatCompletionOptions): Promise<Pr
     else { try { accept(JSON.parse(buffer), false); } catch (error) { if (error instanceof AiServiceError) throw error; throw new AiServiceError('UNSUPPORTED_RESPONSE'); } }
     checkAbort(signal); return { content, streaming, usage: tokens, model };
   } catch (error) { checkAbort(signal); if (error instanceof AiServiceError) throw error; throw new AiServiceError('UNSUPPORTED_RESPONSE'); }
-  finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
 }

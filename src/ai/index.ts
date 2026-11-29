@@ -1,4 +1,5 @@
 export { AiService, type AiServiceOptions } from './service.ts';
+export { AuthoringAiService } from './authoring-service.ts';
 export { CredentialVault, type SafeStorageLike } from './credential-vault.ts';
 export { AiServiceError, publicAiError } from './errors.ts';
 export { canonicalJson, completionEndpoint, normalizeProviderConfig, sha256, validateRequestInput } from './canonical.ts';

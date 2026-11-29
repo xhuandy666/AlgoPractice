@@ -13,7 +13,9 @@ export function assertMode(context: Pick<AiTrustedContext, 'mode' | 'isActive'>)
 }
 export { RESPONSE_CONTRACT, systemPrompt } from './coach-skill.ts';
 export function buildRequestSnapshot(rawInput: AiRequestInput, rawContext: AiTrustedContext, rawProvider: AiProviderConfig, memory?: AiConversationMemory): AiRequestSnapshot {
-  const input = validateRequestInput(rawInput), provider = normalizeProviderConfig(rawProvider);
+  const input = validateRequestInput(rawInput);
+  // Image capability is a settings preference and cannot affect text coach history or caching.
+  const { vision: _vision, ...provider } = normalizeProviderConfig(rawProvider);
   // JSON cloning fixes the snapshot before the first provider await; callback owners may mutate their own objects later.
   const context = JSON.parse(canonicalJson(rawContext)) as AiTrustedContext;
   if (context.attemptId !== input.attemptId || !isLanguage(context.language) || typeof context.code !== 'string' || Buffer.byteLength(context.code) > 512 * 1024 || !Number.isInteger(context.draftRevision) || context.draftRevision < 0) throw new AiServiceError('INVALID_REQUEST');

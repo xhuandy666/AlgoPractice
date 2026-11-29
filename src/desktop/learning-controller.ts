@@ -6,8 +6,9 @@ import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { PracticeStore } from '../storage/practice-store';
-import { AiService, CredentialVault, normalizeProviderConfig, helpCardDecision } from '../ai/index';
-import type { AiProviderConfig, AiProviderState, AiRequestInput, AiTrustedContext, AiHelpRun } from '../shared/ai';
+import { AiService, AuthoringAiService, CredentialVault, normalizeProviderConfig, helpCardDecision } from '../ai/index';
+import { readProviderSettings, rememberProviderSettings, serializeProviderSettings } from '../ai/provider-settings';
+import type { AiModelVisionPreference, AiProviderConfig, AiProviderState, AiRequestInput, AiTrustedContext, AiHelpRun } from '../shared/ai';
 import type { OfficialSubmission } from '../shared/official';
 import type { ConfirmNoteInput, LearningSettingsInput, NoteFilter, SaveNoteInput } from '../shared/learning';
 import type { AdvanceReviewSessionInput, ProblemReviewAssessmentInput, ProblemReviewBatchInput, ProblemReviewCorrectionInput,
@@ -30,13 +31,16 @@ interface Options { dataDirectory: string; version: string; window: BrowserWindo
   onDatabaseError?(error: unknown, operation: string): void; }
 export class LearningController {
   readonly vault: CredentialVault; readonly attachments: AttachmentService; readonly backups: BackupService; readonly reminders: ReminderService; readonly mirror: BackupMirror;
+  readonly authoringAi: AuthoringAiService;
   ai!: AiService; #provider: AiProviderConfig | null = null; #automatic: ReturnType<typeof setInterval> | null = null; #autoTask: Promise<unknown> | null = null;
+  #modelVisions: AiModelVisionPreference[] = []; #providerChanging = false;
   #attachmentQueue: Promise<void> = Promise.resolve(); #gcTask: Promise<void> | null = null;
   #pulse: { attemptId: string; at: number } | null = null; #previews = new Map<string, BackupSummary>(); readonly #providerPath: string;
   #officialCoach!: OfficialAiCoach;
   constructor(private readonly options: Options) {
     this.#providerPath = join(options.dataDirectory, 'ai-provider.json');
     this.vault = new CredentialVault({ directory: join(options.dataDirectory, 'credentials'), safeStorage });
+    this.authoringAi = new AuthoringAiService({ vault: this.vault, resolveProvider: () => this.#providerChanging ? null : this.#provider });
     this.attachments = new AttachmentService({ directory: join(options.dataDirectory, 'attachments'), getAttachment: hash => options.store().getAttachment(hash), registerAttachment: attachment => options.store().registerAttachment(attachment) });
     const notifications = new Map<string, Notification>();
     this.reminders = new ReminderService({ directory: options.dataDirectory, timeZone: () => options.store().getLearningSettings().timeZone, dueCount: () => options.store().dueReviewCount(),
@@ -48,23 +52,32 @@ export class LearningController {
     this.rebind(); this.#register();
   }
   rebind() {
-    const savedProvider = existsSync(this.#providerPath) ? JSON.parse(readFileSync(this.#providerPath, 'utf8')) : null;
-    this.#provider = savedProvider === null ? null : normalizeProviderConfig(savedProvider);
-    this.ai = new AiService({ repository: this.options.store(), vault: this.vault, resolveProvider: () => this.#provider, resolveContext: input => this.#context(input), onEvent: event => { if (!this.options.window.isDestroyed()) this.options.window.webContents.send('ai:event', event); if (['completed','failed','cancelled','interrupted'].includes(event.phase)) { this.options.changed(); this.#officialCoach?.wake(); } } });
+    const settings = readProviderSettings(existsSync(this.#providerPath) ? JSON.parse(readFileSync(this.#providerPath, 'utf8')) : null);
+    this.#provider = settings.config;
+    this.#modelVisions = settings.modelVisions;
+    this.ai = new AiService({ repository: this.options.store(), vault: this.vault, resolveProvider: () => this.#providerChanging ? null : this.#provider, resolveContext: input => this.#context(input), onEvent: event => { if (!this.options.window.isDestroyed()) this.options.window.webContents.send('ai:event', event); if (['completed','failed','cancelled','interrupted'].includes(event.phase)) { this.options.changed(); this.#officialCoach?.wake(); } } });
     this.#officialCoach = new OfficialAiCoach({ store: this.options.store, allowed: () => this.options.isIdle() && (this.options.allowAutomaticAi?.() ?? true),
       provider: () => this.#providerState(), request: input => this.ai.request(input), busy: attemptId => this.ai.isAttemptBusy(attemptId), onError: () => this.options.log('ai.official-analysis-deferred', { operation: 'automatic' }) });
     this.ai.recoverInterrupted(); this.#pulse = null;
   }
-  async #providerState(): Promise<AiProviderState> { return { ...await this.ai.providerState(), autoAnalyzeOfficial: this.options.store().getLearningSettings().aiAutoAnalyzeOfficial === true }; }
+  async #providerState(): Promise<AiProviderState> { return { ...await this.ai.providerState(), modelVisions: this.#modelVisions, autoAnalyzeOfficial: this.options.store().getLearningSettings().aiAutoAnalyzeOfficial === true }; }
   officialCompleted(record: OfficialSubmission): void { this.#officialCoach.completed(record); }
   #context(input: AiRequestInput): AiTrustedContext {
     const context = buildPracticeAiContext(this.options.store(), input);
     return this.options.interviewContext?.(context) ?? context;
   }
   async clearCredentials() {
-    await this.ai.stopAll();
-    const directory = this.vault.directory;
-    if (existsSync(directory)) for (const name of await readdir(directory)) if (/^ai-[a-f0-9]{64}\.credential$/.test(name)) await unlink(join(directory, name));
+    await this.#changeProvider(async () => {
+      const directory = this.vault.directory;
+      if (existsSync(directory)) for (const name of await readdir(directory)) if (/^ai-[a-f0-9]{64}\.credential$/.test(name)) await unlink(join(directory, name));
+    });
+  }
+  async stopAi(): Promise<void> { await Promise.all([this.ai.stopAll(), this.authoringAi.stopAll()]); }
+  async #changeProvider(operation: () => Promise<void>): Promise<void> {
+    if (this.#providerChanging) throw new Error('AI 设置正在保存，请稍后重试。');
+    this.#providerChanging = true;
+    try { await this.stopAi(); await operation(); }
+    finally { this.#providerChanging = false; }
   }
   #withAttachmentLock<T>(operation: () => Promise<T>): Promise<T> { const task = this.#attachmentQueue.then(operation); this.#attachmentQueue = task.then(() => {}, () => {}); return task; }
   #collectDeletedAttachments(): Promise<void> {
@@ -94,7 +107,7 @@ export class LearningController {
     if (!this.options.isIdle() || this.#autoTask || this.backups.status().busy) return;
     this.#autoTask = this.#collectDeletedAttachments().catch(() => this.options.log('attachment.cleanup-deferred', { operation: 'automatic' })).then(() => this.options.isIdle() ? this.#withAttachmentLock(() => this.backups.autoBackup(this.options.store().getLearningSettings().timeZone)) : null).then(result => { if (result) { this.options.changed(); void this.#syncMirror(); } }).catch(error => { this.options.onDatabaseError?.(error, 'backup.automatic'); this.options.log('backup.failed', { operation: 'automatic' }); }).finally(() => { this.#autoTask = null; });
   }
-  async pause() { this.#officialCoach.pause(); if (this.#automatic) clearInterval(this.#automatic); this.#automatic = null; this.reminders.stop(); this.resetActivity(); await Promise.allSettled([this.#autoTask, this.#gcTask, this.#attachmentQueue]); await this.ai.stopAll(); await this.#officialCoach.idle(); }
+  async pause() { this.#officialCoach.pause(); if (this.#automatic) clearInterval(this.#automatic); this.#automatic = null; this.reminders.stop(); this.resetActivity(); const stopAi = this.stopAi(); await Promise.allSettled([this.#autoTask, this.#gcTask, this.#attachmentQueue]); await stopAi; await this.#officialCoach.idle(); }
   async resume() { this.#officialCoach.resume(); await this.reminders.reloadSettings(); await this.start(); }
   async stop() { await this.pause(); }
   async #exportAttachment(hash: string) { const attachment = this.options.store().getAttachment(hash); if (!attachment) throw new Error('附件不存在。'); const selected = await dialog.showSaveDialog(this.options.window, { title: '导出附件', defaultPath: attachment.name }); if (selected.canceled || !selected.filePath) return false; await this.attachments.exportFile(hash, selected.filePath); return true; }
@@ -156,8 +169,24 @@ export class LearningController {
     });
     handle('ai:provider', () => this.#providerState());
     handle('ai:save-auto-analysis', async enabled => { if (typeof enabled !== 'boolean') throw new Error('自动分析设置无效。'); mutate(() => get().updateLearningSettings({ aiAutoAnalyzeOfficial: enabled })); if (!enabled) { this.#officialCoach.pause(); this.#officialCoach.resume(); } return this.#providerState(); });
-    handle('ai:save-provider', async (input, key) => { const config = normalizeProviderConfig(input as AiProviderConfig); await this.ai.stopAll(); if (key !== undefined) { if (typeof key !== 'string') throw new Error('Key 格式无效。'); await this.vault.setKey(config, key); } const temporary = this.#providerPath + '.' + randomUUID() + '.partial'; try { await writeFile(temporary, JSON.stringify(config, null, 2), { mode: 0o600 }); await rename(temporary, this.#providerPath); this.#provider = config; } finally { await unlink(temporary).catch(() => {}); } return this.#providerState(); });
-    handle('ai:clear-key', async () => { await this.ai.clearKey(); return this.#providerState(); }); handle('ai:test', () => this.ai.testConnection());
+    handle('ai:save-provider', async (input, key) => {
+      const config = normalizeProviderConfig(input);
+      if (key !== undefined && typeof key !== 'string') throw new Error('Key 格式无效。');
+      await this.#changeProvider(async () => {
+        const settings = rememberProviderSettings(config, this.#modelVisions);
+        const temporary = this.#providerPath + '.' + randomUUID() + '.partial';
+        try {
+          await writeFile(temporary, serializeProviderSettings(settings), { mode: 0o600 });
+          if (key !== undefined) await this.vault.setKey(config, key);
+          await rename(temporary, this.#providerPath);
+          this.#provider = settings.config;
+          this.#modelVisions = settings.modelVisions;
+        } finally { await unlink(temporary).catch(() => {}); }
+      });
+      return this.#providerState();
+    });
+    handle('ai:clear-key', async () => { await this.#changeProvider(async () => { if (this.#provider) await this.vault.clearKey(this.#provider); }); return this.#providerState(); });
+    handle('ai:test', () => this.ai.testConnection());
     handle('ai:requests', key => get().listAIRequests(id(key))); handle('ai:usage', () => get().getAIUsageSummary()); handle('ai:ask', input => this.ai.request(input as AiRequestInput).finally(() => this.#officialCoach.wake())); handle('ai:cancel', key => this.ai.cancel(id(key)));
     handle('ai:preview-patch', key => this.ai.preparePatch(id(key)));
     handle('ai:apply-patch', async key => { const patch = await this.ai.preparePatch(id(key)); return mutate(() => applyPracticeAiPatch(get(), patch)); });

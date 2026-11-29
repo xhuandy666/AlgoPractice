@@ -4,23 +4,23 @@
 
 **把做过的题，变成下次还会的题。**
 
-为校招和算法面试，把刷题、复盘与复习放进一个本地工作台。
+为校招和算法面试，把面经录入、刷题、对拍和复习放进一个本地工作台。
 
 支持 **Python / Java / Go / C++17**，覆盖函数题与 ACM 输入输出练习。
 
-[下载 v0.98.0](https://github.com/xhuandy666/AlgoPractice/releases/tag/v0.98.0) · [快速开始](#三步开始练习) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/xhuandy666/AlgoPractice/issues)
+[下载 v1.0.0](https://github.com/xhuandy666/AlgoPractice/releases/tag/v1.0.0) · [快速开始](#三步开始练习) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/xhuandy666/AlgoPractice/issues)
 
 </div>
 
-**已有力扣，也可以多一个整理学习过程的地方。** 继续用力扣获取题目、完成官方判题；题炼把练习 → 诊断 → 笔记 → 复习 → 模拟面试串起来，让你回看哪里卡住、安排下次重练，再用限时训练检验掌握情况。
+**继续用力扣刷题和提交，把自己的练习过程留在题炼。** 刷题时可以用参考解找出第一组失败输入，面试后可以把手头的原文和截图整理成一道能重练的题，再把需要巩固的题放进复习计划。
 
-## 为什么不只用力扣？
-
-题炼不是要替代力扣。它适合想把练习节奏、AI 服务和学习积累更多掌握在自己手里的同学：
+## 题炼能帮你做什么
 
 | 你想解决的问题 | 题炼提供的选择 |
 | --- | --- |
-| **按自己的需要使用 AI** | 本地练习、复习和自建模拟面试无需额外题炼订阅。AI 可选，自带 Key，是否启用、选哪家服务由你决定；费用按服务商规则计算。 |
+| **为自己的代码找反例** | 用同一组输入运行待测代码和参考解。找到差异后可以重放、试着缩小反例，再把它留作个人调试用例。 |
+| **把面经里的题加进题库** | 粘贴原文和截图，边编辑边预览，补齐格式和样例后直接开练。录入的题可以加入题单，用于复习和模拟面试。 |
+| **按自己的需要使用 AI** | 本地练习、面经速录、对拍和复习无需额外题炼订阅。AI 可选，使用自己的 API Key，费用由服务商计算。 |
 | **给自己安排一场限时训练** | 可限定一张已导入题单，按题数、难度和时长抽题，也可按企业数据筛选。严格模式独立作答，辅导模式按需求助，结束后回看当时的代码与结果。 |
 | **知道今天该复习哪几题** | 按掌握程度自评，生成题目级安排和每日推荐量；支持延期、暂停、补评与评分更正，不只记录“做过”。 |
 | **从函数题练到笔试输入输出** | 普通练习可自由切换函数式 / ACM，用完整 stdin / stdout 程序练习；四种语言及两种格式分别保存草稿。 |
@@ -28,21 +28,37 @@
 
 ![题炼 v0.96.0 学习中心：今日进度、学习热力图与成长记录](.github/assets/screenshots/learning-center.png)
 
-*以下截图保留 v0.96.0 的真实应用界面，使用隔离样例数据；运行结果来自自建用例的本地执行，学习历史为演示数据，不代表真实账号的官方判题结果。v0.98.0 新增的自测输入、深色外观等功能见下方文字说明。*
+*标注 v0.96.0 的截图来自该版本的真实界面，使用隔离样例数据。截图中的学习历史为演示数据。*
 
-## v0.98.0 新增与改进
+## v1.0 新增
 
-| 模块 | 可以做什么 |
-| --- | --- |
-| **接着上次练习** | 记住题目、语言与题单，首页直接继续未解出的题或进入题单下一题；读取暂时失败时保留记忆并提供重试。 |
-| **更短的复习流程** | 首页开始或继续本轮复习，自评后自动进入下一题；可只读对照以前通过的代码与笔记，结束摘要按实际新增自评统计。 |
-| **自测输入与失败反馈** | 函数题可自行输入一组参数查看输出；结果绑定当时的输入，正常退出前保存输入。普通运行自动展开首个未通过用例。 |
-| **按题单模拟面试** | 从指定题单组卷，缺题时解释原因，不用其他题单补足；仅打开读过的题不会因此被近期练习规则排除。 |
-| **成长详情与新手任务** | 查看完整段位阶梯、经验来源和成就进度；先跑通自带样例，再导入题单，三步全部完成后收起新手引导。 |
-| **外观与阅读偏好** | 浅色、深色或跟随系统；代码字号可调。专题标签默认隐藏，需要时再展开，避免提前提示解法方向。 |
-| **AI 对话空间** | 输入区随内容增高，把更多空间留给对话；笔记草稿和官方自动分析放入“更多操作”，请求中可直接停止。 |
+### 对拍找反例，修完只复跑这一条
 
-各模块的完整变化与修复见 [更新记录](CHANGELOG.md)。应用内检查和下载更新自 v0.96.0 起提供，仍由你确认安装时机。
+在练习工作台打开 **对拍**，填入或从同题历史选一份参考解。待测代码和参考解可以分别使用 Python、Java、Go 或 C++17。支持已适配的普通函数题和 ACM 标准输入输出程序。
+
+- **生成输入。** 可设置数组、矩阵、字符串、二叉树、有向图或无向图等结构的约束，也可以编写 Python 或 Node.js 数据生成脚本。选择 Node.js 脚本时需提供本机 Node.js 环境。
+- **复现并缩小反例。** 对拍在首次发现差异时保存实际输入、双方代码和输出。可以重放原运行，也可以让当前代码复测。适用的反例可尝试缩小，原始反例和缩小后已验证的反例都会保留。
+- **回填并单独复跑。** 预览并确认参考输出后，把反例填入个人调试用例。修改代码后点“只运行这条用例”，原题样例仍保留。对拍和个人调试只显示本地比较结果，独立于官方判题、完成数、经验与复习统计。
+
+![题炼 v1.0：对拍发现并缩小最大连续子数组和的反例](.github/assets/screenshots/stress-v1.png)
+
+### 面经速录，整理后直接开练
+
+在题库点击 **面经速录**，粘贴聊天原文或 Markdown，按需添加最多三张截图。即使只有截图，也能保存原图，稍后补全题面。左边编辑，右边预览。可暂存草稿，核对函数签名或 ACM 格式、样例输入与期望输出后，再确认入库和打开工作台。
+
+面经题可以加入题单、进入兼容的模拟面试题池，并按题目自评和复习。编辑已入库的题面或样例会生成新版本，历史练习仍可回看当时的题面和截图。样例有已核对的期望时，匹配后可按提示自评。样例都没有期望时，可在正常执行后手动标记已解出。
+
+![题炼 v1.0：面经速录的可编辑草稿和题面预览](.github/assets/screenshots/intake-v1.png)
+
+*两张 v1.0 截图来自 macOS 隔离候选包，题面与代码均为合成样例，提取使用本地测试服务。*
+
+### 按需使用 AI 辅助录题和调试
+
+配置自己的 API Key 后，可以用 **AI 提取** 整理选中的文字和截图。确认发送前可核对准确内容、目标接口和模型，处理截图需要支持图片输入的模型。返回的题面和样例先进入可编辑草稿，推测的期望输出会标记，人工核对后才用于样例判断。
+
+对拍可另行请求 AI 生成小规模参考解或数据脚本，或根据保存的反例和当时的代码诊断差异。生成的代码先在预览里编辑和确认，再由你启动运行。已有题面和所需语言环境准备好后，手工录题、对拍、普通练习和复习均可离线使用，无需配置 Key。
+
+完整改动见 [更新记录](CHANGELOG.md)。
 
 ## 少一些准备，直接开始练习
 
@@ -174,25 +190,23 @@ C++ 使用独立 Zig 0.16 后端与 C++17，不要求另装 Xcode / MSVC；也�
 
 旧题库不会自动联网或替换历史快照。在题库点击 **“补全语言模板”**，预览后保存为新版本；内置演示的补全不联网。个人草稿与进行中的旧练习仍使用原版本，新语言练习从新版本开始。缺模板、输入用例或可支持签名时只能读题与记录代码，不能冒充完整本地适配。
 
-**从 v0.91.0 或更早版本升级到 v0.96.0 及之后版本时，需要重新设置。** v0.96.0 开始使用独立的 `TiLian` 数据文件夹，首次打开从空白开始，不迁移旧版数据库或 `.algobak` 备份。旧版数据库、备份、备份副本和语言环境保留在原来的 `AlgoPractice` 文件夹，可继续用旧版查看；新版本需重新准备语言环境、AI Key 和力扣登录。从 v0.96.0 升级到 v0.98.0 沿用 `TiLian` 数据目录。
-
-验收使用隔离数据库、自建代码和本地服务夹具，不自动向你的力扣账号提交，也不调用真实 AI Key。这些检查不等于真实账号的官方判题或真实 AI 服务验收。
-
 ## 下载
 
-**v0.98.0** · 新增自测输入、按题单模拟面试、成长详情、深色外观与代码字号设置，缩短复习与继续练习的操作，并修复保存、恢复和统计问题。完整版本说明与全部附件见 [v0.98.0 Release](https://github.com/xhuandy666/AlgoPractice/releases/tag/v0.98.0)。
-
-直接下载安装包，无需安装 Node.js 或下载源码，按自己的系统和架构选择：
+安装应用无需另装 Node.js。请按系统和架构选择适合的包。
 
 | 你的电脑 | 安装包 | 便携归档 |
 | --- | --- | --- |
-| Mac · Apple Silicon（M 系列） | [DMG · mac-arm64](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-0.98.0-mac-arm64.dmg) | [ZIP · mac-arm64](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-0.98.0-mac-arm64.zip) |
-| Mac · Intel | [DMG · mac-x64](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-0.98.0-mac-x64.dmg) | [ZIP · mac-x64](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-0.98.0-mac-x64.zip) |
-| Windows · x64 | [EXE 安装程序 · win-x64](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-0.98.0-win-x64.exe) | [ZIP · win-x64](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-0.98.0-win-x64.zip) |
+| Mac · Apple Silicon（M 系列） | [DMG · mac-arm64](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-1.0.0-mac-arm64.dmg) | [ZIP · mac-arm64](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-1.0.0-mac-arm64.zip) |
+| Mac · Intel | [DMG · mac-x64](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-1.0.0-mac-x64.dmg) | [ZIP · mac-x64](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-1.0.0-mac-x64.zip) |
+| Windows · x64 | [EXE 安装程序 · win-x64](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-1.0.0-win-x64.exe) | [ZIP · win-x64](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-1.0.0-win-x64.zip) |
 
-Mac 需要 **macOS 14 或更新版本**；Windows 需要 **Windows 10 / 11 x64**。Linux 与 Windows ARM 暂不提供安装包。版本说明见 [v0.98.0 发行页](https://github.com/xhuandy666/AlgoPractice/releases/tag/v0.98.0)，旧版本保留在 [发行历史](https://github.com/xhuandy666/AlgoPractice/releases)。
+Mac 需要 **macOS 14 或更新版本**，Windows 需要 **Windows 10 / 11 x64**。完整安装附件和旧版见 [v1.0.0 发行页](https://github.com/xhuandy666/AlgoPractice/releases/tag/v1.0.0)及[发行历史](https://github.com/xhuandy666/AlgoPractice/releases)。
 
-**已安装 v0.91.0 或更早版本的用户，首次使用自动更新功能仍需手动安装 v0.96.0 或更新版本，可直接安装本页的 v0.98.0。** 旧版不会自行获得新版本的更新能力；升级前请阅读上方的数据兼容说明。
+### 升级前备份
+
+**从 v0.98.0 升级。** 先在“学习设置 → 备份与恢复”将 `.algobak` 保存到数据目录之外。v1.0 沿用 `TiLian` 目录，首次启动会升级数据库；也可在新版中恢复 v0.98.0 的 `.algobak`。如果旧版下载更新失败，可从上方发行页手动下载并安装对应的包。
+
+**从 v0.91.0 或更早版本升级。** 请手动下载安装。v0.96.0 起使用独立的 `TiLian` 数据目录，旧的学习记录和 `.algobak` 请在对应旧版中查看或恢复。新版需要重新准备工具链、API Key 和力扣登录。
 
 应用目前没有正式开发者签名，也未完成 Apple 公证。Mac 首次打开可能显示“Apple could not verify 题炼 is free of malware”。请从本仓库 Release 下载，并按需核对其中的 SHA-256 校验文件。
 
@@ -206,13 +220,13 @@ Windows 首次打开可能出现 SmartScreen 提示。
 
 ## 三步开始练习
 
-1. **加入想练的题。** 在题库点击“一键导入 Hot100”；也可粘贴力扣链接，或导入 [CSV 链接示例](examples/leetcode-links.csv) / [JSON 自建练习](examples/practice.json)。
+1. **加入想练的题。** 在题库点“一键导入 Hot100”或“面经速录”，也可以粘贴力扣链接，或导入 [CSV 链接示例](examples/leetcode-links.csv) / [JSON 自建练习](examples/practice.json)。
 2. **选择语言和答题格式。** 打开题目，选择 Python / Java / Go / C++ 与函数式 / ACM，开始写代码。旧题缺新语言模板时，在题库显式预览“补全语言模板”；ACM 的标准输入与期望输出由你设置，不自动转换官方用例。
 3. **运行并复习。** 用 `⌘ / Ctrl + Enter` 运行。缺少环境时按提示安装，或选择已有兼容环境（CPython 3.14.x、完整 JDK 25、Go 1.27.x 或可实际编译链接 C++17 的环境）。需要官方判题时点击“提交到力扣”；官方 AC 后按提示自评，或在“复习计划”主动添加题目、记录自评，下次按到期安排继续。
 
 想使用 AI，在“学习设置”选择服务、填写自己的 Key 并测试连接即可。
 
-### v0.98.0 使用说明
+### 练习与运行环境
 
 - 正式发行版默认自动检查并后台下载更新；下载完成后由你选择安装时机，不会自行重启。Mac 打开下载好的 DMG 后仍需手动完成安装；Windows EXE 安装版可选择“重启并更新”。详见下方更新说明。
 - 复习按题目维护一份计划。主动自评和当前学习日首次官方 AC 后的自评共用该计划；错过提示可从“待补自评”继续，已记录评分可在历史中更正。
@@ -226,18 +240,18 @@ Windows 首次打开可能出现 SmartScreen 提示。
 - 语言环境始终在本机执行，不是文件或网络沙箱。请只运行理解且信任的代码。新设备首次断网且没有环境时只能阅读与编辑，不能执行。
 - 在 macOS 上，程序运行时整组进程占用内存超过 1 GiB 会被终止并显示为运行错误，防止失控的代码拖垮整台电脑；这是本机保护，不是力扣的内存限制。Windows 暂未启用此限制。
 
-v0.96.0 与 v0.91.0 及更早版本使用不同的数据文件夹，旧记录可继续用对应旧版查看；旧备份不能导入新数据目录。Hot100 是官方题单导入快捷入口，不是随安装包分发完整题面；首次导入需要联网，未缓存内容不能离线阅读。
+Hot100 首次导入需要联网，已缓存的内容可离线阅读。
 
 <details>
 <summary><strong>运行时下载不方便？使用离线安装包</strong></summary>
 
-在 [v0.98.0 的发行附件](https://github.com/xhuandy666/AlgoPractice/releases/tag/v0.98.0) 下载你需要的语言所对应的文件（系统和架构必须匹配）：
+在 [v1.0.0 的发行附件](https://github.com/xhuandy666/AlgoPractice/releases/tag/v1.0.0) 下载你需要的语言所对应的文件（系统和架构必须匹配）：
 
 | 系统 | Python | Java | Go | C++17（Zig） |
 | --- | --- | --- | --- | --- |
-| Apple Silicon Mac | [Python](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-runtime-python-darwin-arm64.tar.gz) | [Java](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-runtime-java-darwin-arm64.tar.gz) | [Go](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-runtime-go-darwin-arm64.tar.gz) | [C++17](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-runtime-cpp-darwin-arm64.tar.xz) |
-| Intel Mac | [Python](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-runtime-python-darwin-x64.tar.gz) | [Java](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-runtime-java-darwin-x64.tar.gz) | [Go](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-runtime-go-darwin-x64.tar.gz) | [C++17](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-runtime-cpp-darwin-x64.tar.xz) |
-| Windows x64 | [Python](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-runtime-python-win32-x64.tar.gz) | [Java](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-runtime-java-win32-x64.zip) | [Go](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-runtime-go-win32-x64.zip) | [C++17](https://github.com/xhuandy666/AlgoPractice/releases/download/v0.98.0/AlgoPractice-runtime-cpp-win32-x64.zip) |
+| Apple Silicon Mac | [Python](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-runtime-python-darwin-arm64.tar.gz) | [Java](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-runtime-java-darwin-arm64.tar.gz) | [Go](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-runtime-go-darwin-arm64.tar.gz) | [C++17](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-runtime-cpp-darwin-arm64.tar.xz) |
+| Intel Mac | [Python](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-runtime-python-darwin-x64.tar.gz) | [Java](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-runtime-java-darwin-x64.tar.gz) | [Go](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-runtime-go-darwin-x64.tar.gz) | [C++17](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-runtime-cpp-darwin-x64.tar.xz) |
+| Windows x64 | [Python](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-runtime-python-win32-x64.tar.gz) | [Java](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-runtime-java-win32-x64.zip) | [Go](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-runtime-go-win32-x64.zip) | [C++17](https://github.com/xhuandy666/AlgoPractice/releases/download/v1.0.0/AlgoPractice-runtime-cpp-win32-x64.zip) |
 
 无需解压。在“运行环境”分别选择对应语言的“安装离线包”，应用会校验并安装。请保留下载包原样，重新压缩的归档无法通过校验。
 
@@ -251,7 +265,7 @@ v0.96.0 与 v0.91.0 及更早版本使用不同的数据文件夹，旧记录可
 
 **我的数据会上传到哪里？**
 
-学习数据默认保存在本机。使用 AI 时，当前请求所需的上下文会发给你配置的服务；来源导入会访问对应站点；应用更新会向 GitHub 查询公开正式版本，并从对应发行附件下载更新包，不发送代码、题目、笔记、学习记录或 Key。点击“提交到力扣”会将当时的代码和语言发送到力扣国服，并在你的力扣账号中留下提交记录。API Key 通过系统加密能力保存，不写入学习备份。
+学习数据默认保存在本机。使用 AI 时，请求所需的上下文会发给你配置的服务。面经提取可在发送前预览选中的文字和图片，对拍 AI 可查看将发送的题面或反例上下文。导入联网题源时会访问对应站点，更新只查询 GitHub 公开发行版并下载对应附件，提交到力扣时会把当前代码和语言发给力扣国服。API Key 通过系统加密能力保存在本机，迁移时需要重新配置。
 
 **如何更新应用？**
 

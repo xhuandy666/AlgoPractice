@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import * as monaco from 'monaco-editor/editor/editor.api';
 import 'monaco-editor/languages/definitions/python/register';
 import 'monaco-editor/languages/definitions/java/register';
+import 'monaco-editor/languages/definitions/javascript/register';
 import 'monaco-editor/languages/definitions/go/register';
 import 'monaco-editor/languages/definitions/cpp/register';
 // The bare editor API has no completion UI; this adds the suggest widget with word-based suggestions.
@@ -56,7 +57,8 @@ const suggestionOptions = (mode: SuggestionMode): monaco.editor.IEditorOptions =
 });
 const SUGGEST_KEYS = [monaco.KeyMod.CtrlCmd | monaco.KeyCode.Space, monaco.KeyMod.WinCtrl | monaco.KeyCode.Space, monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyI, monaco.KeyMod.Alt | monaco.KeyCode.Escape];
 
-export function Editor({ code, language, readOnly = false, suggestions = 'manual', label = '解题代码', diagnostics = noDiagnostics, reveal, onChange, onRun }: { code: string; language: Language; readOnly?: boolean; suggestions?: SuggestionMode; label?: string; diagnostics?: Diagnostic[]; reveal?: { line: number; column: number; serial: number } | null; onChange: (value: string) => void; onRun: () => void }) {
+export function Editor({ code, language, readOnly = false, suggestions = 'manual', label = '解题代码', diagnostics = noDiagnostics, reveal, onChange, onRun }: { code: string; language: Language | 'javascript'; readOnly?: boolean; suggestions?: SuggestionMode; label?: string; diagnostics?: Diagnostic[]; reveal?: { line: number; column: number; serial: number } | null; onChange?: (value: string) => void; onRun?: () => void }) {
+  const monacoLanguage = language === 'javascript' ? language : LANGUAGE_DETAILS[language].monacoLanguage;
   const updatingFromProps = useRef(false);
   const modelValue = useRef(code);
   const hasMarkers = useRef(false);
@@ -67,7 +69,7 @@ export function Editor({ code, language, readOnly = false, suggestions = 'manual
   const { fontSize } = useEditorPreferences(); const preferences = useRef({ fontSize }); preferences.current = { fontSize };
   useEffect(() => {
     defineEditorTheme();
-    const model = monaco.editor.createModel(code, LANGUAGE_DETAILS[language].monacoLanguage);
+    const model = monaco.editor.createModel(code, monacoLanguage);
     const editor = monaco.editor.create(host.current!, {
       model, theme: 'algopractice', automaticLayout: true, minimap: { enabled: false },
       fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--font-mono'),
@@ -81,9 +83,9 @@ export function Editor({ code, language, readOnly = false, suggestions = 'manual
     instance.current = editor;
     const listener = editor.onDidChangeModelContent(() => {
       modelValue.current = editor.getValue();
-      if (!updatingFromProps.current) callbacks.current.onChange(modelValue.current);
+      if (!updatingFromProps.current) callbacks.current.onChange?.(modelValue.current);
     });
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => callbacks.current.onRun());
+    if (onRun) editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => callbacks.current.onRun?.());
     suggestAllowed.current = editor.createContextKey('algopracticeSuggestAllowed', suggestions !== 'off');
     for (const key of SUGGEST_KEYS) editor.addCommand(key, () => {}, '!algopracticeSuggestAllowed');
     return () => { listener.dispose(); editor.dispose(); model.dispose(); instance.current = null; };
@@ -94,8 +96,8 @@ export function Editor({ code, language, readOnly = false, suggestions = 'manual
   }, [code]);
   useEffect(() => {
     const model = instance.current?.getModel();
-    if (model && model.getLanguageId() !== LANGUAGE_DETAILS[language].monacoLanguage) monaco.editor.setModelLanguage(model, LANGUAGE_DETAILS[language].monacoLanguage);
-  }, [language]);
+    if (model && model.getLanguageId() !== monacoLanguage) monaco.editor.setModelLanguage(model, monacoLanguage);
+  }, [monacoLanguage]);
   useEffect(() => { instance.current?.updateOptions({ readOnly }); }, [readOnly]);
   useEffect(() => { instance.current?.updateOptions({ fontSize, lineHeight: editorLineHeight(fontSize) }); }, [fontSize]);
   useEffect(() => {

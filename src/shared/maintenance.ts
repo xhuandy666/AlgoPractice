@@ -1,5 +1,6 @@
 import type { Attachment, LearningSettings } from './learning';
 import type { AiProviderConfig } from './ai';
+import type { IntakeImage } from './interview-intake';
 
 export const AI_PROVIDER_SETTINGS_FILE = 'ai-provider.json';
 export const REMINDER_SETTINGS_FILE = 'review-reminder-settings.json';
@@ -24,7 +25,11 @@ export interface BackupManifest {
   id: string; createdAt: string; kind: BackupKind; localDay: string | null; dataFingerprint: string; files: BackupFile[];
 }
 export interface BackupSettings { learning: LearningSettings; reminders: ReminderSettings; aiProvider: AiProviderConfig | null; }
-export interface BackupSnapshot { schemaVersion: number; attachments: Attachment[]; mediaHashes: string[]; learningSettings: LearningSettings; }
+export interface BackupSnapshot {
+  schemaVersion: number; attachments: Attachment[]; mediaHashes: string[]; learningSettings: LearningSettings;
+  problemAssets?: { problemId: string; images: IntakeImage[] }[];
+  draftAssets?: { draftId: string; problemId: string; images: IntakeImage[] }[];
+}
 export interface BackupSummary { path: string; manifest: BackupManifest; bytes: number; }
 /** Result of a manual update check against the project's public GitHub releases. */
 export interface UpdateCheck { current: string; latest: string; newer: boolean; url: string; name: string | null; publishedAt: string | null }

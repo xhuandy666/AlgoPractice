@@ -1,6 +1,8 @@
-import { useId, useState } from 'react';
-import type { AcmTestCase, AcmTestConfig } from '../shared/answer-format';
+import { useId, useState, type ReactNode } from 'react';
+import { ACM_CASE_LIMIT, ACM_TEST_BYTES_LIMIT, acmCaseBytes, type AcmTestCase, type AcmTestConfig } from '../shared/answer-format';
+import type { StressPersonalCase } from '../shared/stress';
 import { HelpHint } from './HelpHint';
+import { StressPersonalCasePicker } from './StressPersonalCases';
 import './acm-input.css';
 
 export interface AcmInputPanelProps {
@@ -9,36 +11,53 @@ export interface AcmInputPanelProps {
   disabled: boolean;
   inputDescription: string;
   outputDescription: string;
+  personal?: { cases: readonly StressPersonalCase[]; selected?: StressPersonalCase; loading: boolean; unavailable: boolean; onSelect: (id?: string) => void; details: ReactNode };
 }
 
-export function AcmInputPanel({ config, onChange, disabled, inputDescription, outputDescription }: AcmInputPanelProps) {
+export function AcmInputPanel({ config, onChange, disabled, inputDescription, outputDescription, personal }: AcmInputPanelProps) {
   const id = useId();
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [limitError, setLimitError] = useState('');
   const currentIndex = Math.min(selectedIndex, config.cases.length - 1);
   const current = config.cases[currentIndex];
   const hasExpected = current && Object.hasOwn(current, 'expected');
+  const total = config.cases.length + (personal?.cases.length ?? 0);
+  const personalBytes = personal?.cases.reduce((bytes, item) => bytes + acmCaseBytes({ stdin: item.input.stdin, expected: item.expected }), 0) ?? 0;
+  const limitsUnknown = personal?.loading || personal?.unavailable;
   function updateCase(next: AcmTestCase) {
     if (disabled) return;
-    onChange({ ...config, cases: config.cases.map((test, index) => index === currentIndex ? next : test) });
+    const cases = config.cases.map((test, index) => index === currentIndex ? next : test);
+    const caseBytes = cases.reduce((bytes, item) => bytes + acmCaseBytes(item), 0);
+    if (caseBytes + personalBytes > ACM_TEST_BYTES_LIMIT && acmCaseBytes(next) >= acmCaseBytes(current)) {
+      setLimitError('本地输入、期望输出与个人用例的总大小最多 1 MiB。请删减已有内容。'); return;
+    }
+    setLimitError('');
+    onChange({ ...config, cases });
   }
   function addCase() {
-    if (disabled || config.cases.length >= 50) return;
+    if (disabled || limitsUnknown || total >= ACM_CASE_LIMIT) return;
     setSelectedIndex(config.cases.length);
+    personal?.onSelect();
     onChange({ ...config, cases: [...config.cases, { stdin: '' }] });
   }
   function removeCase() {
     if (disabled || config.cases.length <= 1) return;
     setSelectedIndex(Math.max(0, currentIndex - 1));
+    setLimitError('');
     onChange({ ...config, cases: config.cases.filter((_, index) => index !== currentIndex) });
   }
   return <section className="acm-input-panel" aria-labelledby={`${id}-title`}>
-    <div className="acm-input-heading"><div className="heading-with-help"><h3 id={`${id}-title`}>标准输入与测试</h3><HelpHint label="标准输入与测试说明">{inputDescription} {outputDescription} 输入输出总量最多 1 MiB。</HelpHint></div><span>{config.cases.length} / 50 组用例</span></div>
+    <div className="acm-input-heading"><div className="heading-with-help"><h3 id={`${id}-title`}>标准输入与测试</h3><HelpHint label="标准输入与测试说明">{inputDescription} {outputDescription} 输入输出总量最多 1 MiB。</HelpHint></div><span>{total} / {ACM_CASE_LIMIT} 组用例</span></div>
     <div className="acm-case-controls">
       <div className="acm-case-picker" role="group" aria-label="选择 ACM 用例">{config.cases.map((_, index) => <button
-        key={index} className="text-button" aria-pressed={currentIndex === index} onClick={() => setSelectedIndex(index)}>用例 {index + 1}</button>)}</div>
-      <button className="text-button" disabled={disabled || config.cases.length >= 50} onClick={addCase}>新增用例</button>
+        key={index} className="text-button" aria-pressed={!personal?.selected && currentIndex === index} onClick={() => { personal?.onSelect(); setSelectedIndex(index); }}>用例 {index + 1}</button>)}</div>
+      {personal && <StressPersonalCasePicker cases={personal.cases} selected={personal.selected} onSelect={personal.onSelect} />}
+      <button className="text-button" disabled={disabled || limitsUnknown || total >= ACM_CASE_LIMIT} onClick={addCase}>新增用例</button>
     </div>
-    {current && <fieldset className="acm-case-fields" disabled={disabled}>
+    {total >= ACM_CASE_LIMIT && <p className="stress-note">已达 {ACM_CASE_LIMIT} 组上限。删除已有用例后可继续添加。</p>}
+    {limitError && <p className="error-text" role="alert">{limitError}</p>}
+    {personal?.selected ? personal.details : <>
+    {current && <fieldset className="acm-case-fields" disabled={disabled || limitsUnknown}>
       <legend className="acm-case-legend">用例 {currentIndex + 1}</legend>
       <div className="acm-io-fields">
         <div className="acm-io-column">
@@ -63,5 +82,6 @@ export function AcmInputPanel({ config, onChange, disabled, inputDescription, ou
       </select>
       <HelpHint id={`${id}-compare-help`} label="输出比较规则说明">{config.compare === 'normalized' ? '统一换行，忽略行尾空格、Tab 和末尾换行；其他内容仍参与比较。' : '空格、Tab 和换行都必须一致。'}不支持浮点容差、无序或多解判定；本地通过不等于官方 AC。</HelpHint>
     </div>
+    </>}
   </section>;
 }

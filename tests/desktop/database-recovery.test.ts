@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
 import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
@@ -9,9 +10,10 @@ import { test } from 'node:test';
 import { AttachmentService } from '../../src/desktop/attachment-service.ts';
 import { BackupService, recoverInterruptedRestore } from '../../src/desktop/backup-service.ts';
 import { PracticeStore } from '../../src/storage/practice-store.ts';
-import { INTEGRITY_CHECK_REQUEST, requestIntegrityCheck } from '../../src/desktop/database-health.ts';
+import { INTEGRITY_CHECK_REQUEST, probeDatabaseFile, requestIntegrityCheck } from '../../src/desktop/database-health.ts';
 import { damagedDatabasePrompt, describeAge, keptDirectoryName, openWithRecovery, type DamagedDatabasePrompt } from '../../src/desktop/database-recovery.ts';
 import { integrityFailure } from '../../src/storage/sqlite-integrity.ts';
+import { APPLICATION_ID, PREVIOUS_SCHEMA_VERSION, SCHEMA_V11, SCHEMA_VERSION } from '../../src/storage/schema.ts';
 import { AI_PROVIDER_SETTINGS_FILE, DEFAULT_REMINDER_SETTINGS, REMINDER_SETTINGS_FILE, type BackupSnapshot, type RestoreLifecycle } from '../../src/shared/maintenance.ts';
 
 const learning = { dailyReviewBudget: 3, dailyPracticeGoal: 3, timeZone: 'Asia/Shanghai', updatedAt: '2026-09-08T00:00:00.000Z', aiAutoAnalyzeOfficial: false };
@@ -215,4 +217,83 @@ test('end to end with the real store: a damaged practice.sqlite comes back from 
   assert.equal((await attachments.read(attachment.hash)).bytes.toString(), '# 边界\n恢复后附件仍可读取。');
   store.integrityCheck();
   assert.equal(sha(readFileSync(join(opened.restored!.keptDirectory, 'practice.sqlite'))), sha(garbage));
+});
+
+function crashWithWal(file: string, applicationId: number, version: number): number {
+  const schema = `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; ${SCHEMA_V11}
+    PRAGMA application_id=${applicationId}; PRAGMA user_version=${version}; PRAGMA wal_checkpoint(TRUNCATE);`;
+  const child = spawnSync(process.execPath, ['--no-warnings', '-e', `
+    const { DatabaseSync } = require('node:sqlite');
+    const { writeSync } = require('node:fs');
+    const db = new DatabaseSync(${JSON.stringify(file)});
+    db.exec(${JSON.stringify(schema)});
+    const { rootpage } = db.prepare("SELECT rootpage FROM sqlite_schema WHERE name = 'notes'").get();
+    const { page_size } = db.prepare('PRAGMA page_size').get();
+    db.exec("INSERT INTO problems VALUES ('committed to WAL')");
+    writeSync(1, String((rootpage - 1) * page_size));
+    process.kill(process.pid, 'SIGKILL');`], { encoding: 'utf8' });
+  assert.equal(child.error, undefined, child.stderr);
+  if (process.platform === 'win32') assert.ok(Number.isInteger(child.status) && child.status !== 0, child.stderr);
+  else assert.equal(child.signal, 'SIGKILL', child.stderr);
+  assert.ok(statSync(`${file}-wal`).size > 0);
+  const offset = Number(child.stdout);
+  assert.ok(offset > 0);
+  return offset;
+}
+
+function openForUpgrade(root: string, ask: (prompt: DamagedDatabasePrompt) => Promise<number>) {
+  const file = join(root, 'practice.sqlite');
+  return openWithRecovery({ dataDirectory: root, appVersion: '1.0.0', inspectSnapshot: PracticeStore.inspectBackupSnapshot,
+    open: async () => { await PracticeStore.prepareDatabaseUpgrade(file); return new PracticeStore(file); },
+    close: store => store.close(), now: () => NOW, log: () => {}, ask });
+}
+
+test('deep schema 11 damage keeps the original SQLite and pending WAL bytes on decline or through recovery', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'tilian-damaged-upgrade-')), file = join(root, 'practice.sqlite');
+  const store = new PracticeStore(file);
+  t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+  const lifecycle: RestoreLifecycle = { hasActiveInterview: () => false, enterMaintenance: async () => {}, closeDatabase: () => {}, openDatabase: () => {}, clearCredentials: async () => {}, leaveMaintenance: () => {} };
+  const backup = new BackupService({ dataDirectory: root, appVersion: '1.0.0', lifecycle, now: () => NOW,
+    snapshotDatabase: path => store.backupTo(path), inspectSnapshot: PracticeStore.inspectBackupSnapshot, getReminderSettings: () => ({ ...DEFAULT_REMINDER_SETTINGS }) });
+  store.saveDraft({ problemId: 'safe', language: 'python', code: 'backup contents' });
+  await backup.create();
+  store.close();
+  rmSync(file);
+  const damageOffset = crashWithWal(file, APPLICATION_ID, PREVIOUS_SCHEMA_VERSION);
+  const fd = openSync(file, 'r+');
+  try { writeSync(fd, Buffer.from([255]), 0, 1, damageOffset); } finally { closeSync(fd); }
+  assert.equal(probeDatabaseFile(file).verdict, 'ok', 'a schema-only probe cannot see this corruption');
+  const original = [readFileSync(file), readFileSync(`${file}-wal`)];
+  const first = await openForUpgrade(root, async prompt => {
+    assert.deepEqual(prompt.actions, ['restore', 'quit']);
+    return 1;
+  });
+  assert.deepEqual(first, { quit: true });
+  assert.deepEqual([readFileSync(file), readFileSync(`${file}-wal`)], original);
+  assert.ok(!readdirSync(root).some(name => name.startsWith('before-schema-')));
+
+  requestIntegrityCheck(root);
+  const restored = await openForUpgrade(root, async prompt => {
+    assert.deepEqual(prompt.actions, ['restore', 'quit'], 'a damaged database cannot continue through a required migration');
+    return 0;
+  });
+  assert.ok('store' in restored && restored.restored);
+  try {
+    assert.equal(restored.store.getDraft('safe', 'python')?.code, 'backup contents');
+    const kept = join(restored.restored.keptDirectory, 'practice.sqlite');
+    assert.deepEqual([readFileSync(kept), readFileSync(`${kept}-wal`)], original);
+  } finally { restored.store.close(); }
+});
+
+test('startup refuses a foreign lineage and a future schema without checkpointing either WAL', async t => {
+  for (const [applicationId, version] of [[APPLICATION_ID + 1, PREVIOUS_SCHEMA_VERSION], [APPLICATION_ID, SCHEMA_VERSION + 1]]) {
+    const root = mkdtempSync(join(tmpdir(), 'tilian-unsupported-upgrade-')), file = join(root, 'practice.sqlite');
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    crashWithWal(file, applicationId, version);
+    const original = [readFileSync(file), readFileSync(`${file}-wal`)];
+    const files = readdirSync(root).sort();
+    await assert.rejects(openForUpgrade(root, async () => assert.fail('unsupported databases should never offer recovery')), new RegExp(`Unsupported schema version: ${version}`));
+    assert.deepEqual([readFileSync(file), readFileSync(`${file}-wal`)], original);
+    assert.deepEqual(readdirSync(root).sort(), files);
+  }
 });

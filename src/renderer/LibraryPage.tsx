@@ -3,16 +3,18 @@ import { saveDisplayPreferences, useDisplayPreferences } from './display-prefere
 import type { DesktopBridge, LibraryIndex, PreparedProblemRefresh } from '../shared/bridge';
 import type { PageResult, PracticeState, ProblemListItem, ProblemPageFilter } from '../shared/learning';
 import { makeFrozenPracticeSource, makeLibraryPracticeSource, resolvePracticeNavigation, type PracticeNavigationSource } from '../shared/practice-navigation';
-import { capability, difficultyLabel, sourceLabel } from '../shared/presentation';
-import { dateTime, errorText, Icon, Statement } from './ui';
+import { capability, difficultyLabel, sourceLabel, solvedSourceLabel } from '../shared/presentation';
+import { dateTime, errorText, Icon, shortcut, Statement } from './ui';
 import { Mascot } from './Mascot';
 import { Hot100Card } from './Hot100Card';
 import { HelpHint } from './HelpHint';
 import { LANGUAGES, languageLabel, type Language } from '../shared/languages';
 import { readOnlyCandidates, refreshReadOnlyProblems, type BulkRefreshProgress } from './bulk-refresh';
+import { intakePasteContent, intakePasteIsEditable, type IntakeStart } from './IntakeDialog';
+import { editsFrozen } from './pending-saves';
 
-export function LibraryPage({ api, data, onOpen, onImport, onChanged, onError }: {
-  api: DesktopBridge | undefined; data: LibraryIndex; onOpen: (id: string, source?: PracticeNavigationSource, list?: { id: string; title: string }) => void; onImport: (url?: string) => void; onChanged: () => Promise<void>; onError: (error: string) => void;
+export function LibraryPage({ api, data, onOpen, onImport, onChanged, onError, onIntake }: {
+  api: DesktopBridge | undefined; data: LibraryIndex; onOpen: (id: string, source?: PracticeNavigationSource, list?: { id: string; title: string }) => void; onImport: (url?: string) => void; onChanged: () => Promise<void>; onError: (error: string) => void; onIntake: (start: IntakeStart) => void;
 }) {
   const [query, setQuery] = useState(''); const [listId, setListId] = useState(''); const [chapterId, setChapterId] = useState('');
   const [difficulty, setDifficulty] = useState(''); const [support, setSupport] = useState(''); const [practiceState, setPracticeState] = useState<PracticeState | ''>('');
@@ -26,6 +28,20 @@ export function LibraryPage({ api, data, onOpen, onImport, onChanged, onError }:
   const bulkController = useRef<AbortController | null>(null);
   const currentList = useRef(listId); currentList.current = listId;
   useEffect(() => () => bulkController.current?.abort(), []);
+  useEffect(() => {
+    if (!api) return;
+    const paste = (event: ClipboardEvent) => {
+      if (event.defaultPrevented || editsFrozen() || !document.hasFocus() || document.visibilityState !== 'visible'
+          || document.querySelector('dialog[open]') || intakePasteIsEditable(event.target) || intakePasteIsEditable(document.activeElement)
+          || !event.clipboardData) return;
+      const start = intakePasteContent(event.clipboardData);
+      if (!start.text && !start.files?.length) return;
+      event.preventDefault();
+      onIntake(start);
+    };
+    window.addEventListener('paste', paste);
+    return () => window.removeEventListener('paste', paste);
+  }, [api, onIntake]);
   useEffect(() => {
     setReadOnly([]); if (!api || !listId) return;
     const controller = new AbortController();
@@ -77,8 +93,16 @@ export function LibraryPage({ api, data, onOpen, onImport, onChanged, onError }:
   // Clears every list control at once: a filter left behind keeps the list empty after "查看全部题目".
   const showAll = () => { setQuery(''); setListId(''); setChapterId(''); setDifficulty(''); setSupport(''); setPracticeState(''); setLanguage(''); setPage(0); };
   const operation = async (key: string, action: () => Promise<void>) => { setBusy(key); try { await action(); } catch (error) { onError(errorText(error)); } finally { setBusy(''); } };
-  return <section className="library-page scroll-page">
-    <div className="page-banner" data-tone="blue"><span className="page-banner-icon" aria-hidden="true"><Icon name="library" size={30} /></span><div><h2>我的题库</h2><p>本机共 {data.totalProblems} 道题 · {data.lists.length} 个题单，挑一题开练吧</p></div><button className="button primary" onClick={() => onImport()}>导入题单</button></div>
+  return <section className="library-page scroll-page"
+    onDragOver={event => { if (api && event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
+    onDrop={event => {
+      if (!api || !event.dataTransfer.types.includes('Files')) return;
+      event.preventDefault();
+      if (editsFrozen() || document.querySelector('dialog[open]')) return;
+      const files = Array.from(event.dataTransfer.files).filter(file => file.type.startsWith('image/') || /\.(?:png|jpe?g|webp)$/i.test(file.name));
+      if (files.length) onIntake({ files });
+    }}>
+    <div className="page-banner" data-tone="blue"><span className="page-banner-icon" aria-hidden="true"><Icon name="library" size={30} /></span><div><h2>我的题库</h2><p>本机共 {data.totalProblems} 道题 · {data.lists.length} 个题单，挑一题开练吧</p></div><div className="compact-actions library-banner-actions"><button className="button intake-entry" type="button" disabled={!api} title={`也可在题库空白处按 ${shortcut('V')} 粘贴`} onClick={() => onIntake({})}><Icon name="note" size={18} /> 面经速录</button><button className="button primary" onClick={() => onImport()}>导入题单</button></div></div>
     <Hot100Card api={api} lists={data.lists} jobs={data.jobs} progress={data.progress} onChanged={onChanged} onView={id => { setListId(id); setChapterId(''); setQuery(''); setDifficulty(''); setSupport(''); setPracticeState(''); setPage(0); }} />
     <div className="library-filters">
       <label className="search-field"><span className="sr-only">搜索题目</span><Icon name="search" /><input type="search" placeholder="题名、编号或标签" value={query} onChange={event => { setQuery(event.target.value); setPage(0); }} /></label>
@@ -101,10 +125,10 @@ export function LibraryPage({ api, data, onOpen, onImport, onChanged, onError }:
         const missingNewTemplates = !problem.capabilities.go || !hasCppTemplate;
         const difficultyId = content.difficulty.toLowerCase();
         return <div className="problem-table-row" role="row" key={item?.key ?? problem.id} data-difficulty={difficultyId} data-runnable={available.canRun} style={{ '--card-index': index } as CSSProperties}>
-          <div role="cell" className="problem-name"><span className="row-index" aria-hidden="true">{safePage * 30 + index + 1}</span><div><button className="title-button" onClick={() => open(problem.id)}>{content.title}</button>{problem.practice?.solved ? <span className="practice-chip" data-state="solved">已解出</span> : problem.practice?.practiced ? <span className="practice-chip" data-state="practiced">练过</span> : null}{problem.practice?.reviewDue && <span className="practice-chip" data-state="due">待复习</span>}<p>{display.topicTags ? <>{content.tags.slice(0, 3).join(' · ') || sourceLabel(content.source)}{content.source === 'local' && content.tags.length > 0 ? ' · 自建样例' : ''}</> : sourceLabel(content.source)}</p></div></div>
+          <div role="cell" className="problem-name"><span className="row-index" aria-hidden="true">{safePage * 30 + index + 1}</span><div><button className="title-button" onClick={() => open(problem.id)}>{content.title}</button>{problem.practice?.solved ? <span className="practice-chip" data-state="solved">{problem.practice.solvedSource ? solvedSourceLabel(problem.practice.solvedSource) : '已解出'}</span> : problem.practice?.practiced ? <span className="practice-chip" data-state="practiced">练过</span> : null}{problem.practice?.reviewDue && <span className="practice-chip" data-state="due">待复习</span>}<p>{display.topicTags ? <>{content.tags.slice(0, 3).join(' · ') || sourceLabel(content.source)}{content.tags.length > 0 && (content.source === 'local' || content.source === 'custom_interview') ? ` · ${sourceLabel(content.source)}` : ''}</> : sourceLabel(content.source)}</p></div></div>
           <span role="cell" className="difficulty-text" data-difficulty={difficultyId}>{difficultyLabel(content.difficulty)}</span>
           <span role="cell" className={available.canRun ? 'availability success-text' : 'availability muted'}><span className="availability-label">{available.canRun && <Icon name="check" size={14} strokeWidth={3} />}{available.label}</span><small>{LANGUAGES.filter(id => id === 'cpp' ? hasCppTemplate : problem.capabilities[id]).map(languageLabel).join(' / ') || '暂无语言模板'}</small>{content.media?.complete === false && <small>图示未完整缓存</small>}</span>
-          <div role="cell" className="row-actions"><button className={available.canRun ? 'button primary row-start' : 'button row-start'} onClick={() => open(problem.id)}>{available.canRun ? '练习' : '读题'}</button>{(content.sourceUrl || (content.source === 'local' && missingNewTemplates)) && <button className="text-button" disabled={!api || !!busy} title={content.sourceUrl ? '主动读取线上题面和语言模板，确认后保存新版本；不覆盖旧练习或个人代码。' : '从随应用提供的本地演示补全模板，不联网。'} onClick={() => operation(problem.id, async () => setRefresh(await api!.previewProblemRefresh(problem.id)))}>{busy === problem.id ? '正在读取…' : missingNewTemplates ? '补全语言模板' : '刷新题面'}</button>}{resultList && item && <button className="text-button" disabled={!api || !!busy} onClick={() => operation(item.key, async () => { await api!.detachListItem(resultList.id, item.key, resultList.revision); await onChanged(); })}>移出题单</button>}</div>
+          <div role="cell" className="row-actions"><button className={available.canRun ? 'button primary row-start' : 'button row-start'} onClick={() => open(problem.id)}>{available.canRun ? '练习' : '读题'}</button>{content.source === 'custom_interview' && <button type="button" className="text-button" disabled={!api || !!busy} onClick={() => onIntake({ problemId: problem.id })}>编辑题面 / 样例</button>}{(content.source === 'leetcode-cn' && content.sourceUrl || content.source === 'local' && missingNewTemplates) && <button className="text-button" disabled={!api || !!busy} title={content.sourceUrl ? '主动读取线上题面和语言模板，确认后保存新版本；不覆盖旧练习或个人代码。' : '从随应用提供的本地演示补全模板，不联网。'} onClick={() => operation(problem.id, async () => setRefresh(await api!.previewProblemRefresh(problem.id)))}>{busy === problem.id ? '正在读取…' : missingNewTemplates ? '补全语言模板' : '刷新题面'}</button>}{resultList && item && <button className="text-button" disabled={!api || !!busy} onClick={() => operation(item.key, async () => { await api!.detachListItem(resultList.id, item.key, resultList.revision); await onChanged(); })}>移出题单</button>}</div>
         </div>;
       })}
     </div>

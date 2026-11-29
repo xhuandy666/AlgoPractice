@@ -8,6 +8,11 @@ export const trustedPassSql = (alias = '') =>
   `(${column(alias, 'status')} = 'passed' AND ${column(alias, 'expected_output_source')} = 'native-samples')`;
 export const officialAcceptedSql = (alias = '') =>
   `(${column(alias, 'status')} = 'completed' AND json_extract(${column(alias, 'result_json')}, '$.status') = 'accepted')`;
+export const problemSolvedSql = (problemId: string) =>
+  `EXISTS(SELECT 1 FROM problem_solve_evidence e WHERE e.problem_id = ${problemId})`;
+export const problemSolvedSourceSql = (problemId: string) =>
+  `(SELECT e.source FROM problem_solve_evidence e WHERE e.problem_id = ${problemId}
+    ORDER BY CASE e.source WHEN 'official' THEN 0 WHEN 'intake-samples' THEN 1 WHEN 'intake-manual' THEN 2 ELSE 3 END LIMIT 1)`;
 
 /** Run outcomes that judge the code wrong whatever its expected outputs: a failed comparison, or code that did not build or finish. */
 const JUDGED_FAILURES = `('wrong_answer','compile_error','runtime_error','timeout','output_limit')`;
@@ -21,9 +26,10 @@ const EXECUTED = `('passed','completed','wrong_answer','compile_error','runtime_
  * end_blocker says why an end does not count: 'failed' (the latest run of the final code before the end failed, or an
  * official judge rejected it) or 'unrun' (the final code was neither run nor submitted before the end). */
 export function attemptCompletionsSql(where = '') {
-  const failed: CompletionBlocker = 'failed', unrun: CompletionBlocker = 'unrun';
+  const failed: CompletionBlocker = 'failed', unrun: CompletionBlocker = 'unrun', unconfirmed: CompletionBlocker = 'unconfirmed';
   const blocker = `CASE WHEN ended_at IS NULL THEN NULL
       WHEN rejected OR final_run_status IN ${JUDGED_FAILURES} THEN '${failed}'
+      WHEN intake AND final_run_status IN ('passed','completed') THEN '${unconfirmed}'
       WHEN final_run_status IN ('passed','completed') OR (final_run_status IS NULL AND submitted) THEN NULL
       ELSE '${unrun}' END`;
   // "LIMIT -1" keeps SQLite from flattening these subqueries: flattened, every reference to a column re-runs its
@@ -33,8 +39,9 @@ export function attemptCompletionsSql(where = '') {
     FROM (SELECT attempt_id, problem_id, solved_at, end_blocker, CASE WHEN ended_at IS NOT NULL AND end_blocker IS NULL THEN ended_at END AS end_ok
       FROM (SELECT attempt_id, problem_id, solved_at, ended_at, ${blocker} AS end_blocker
       FROM (SELECT a.id AS attempt_id, a.problem_id, a.ended_at,
-          (SELECT MIN(at) FROM (SELECT r.created_at AS at FROM runs r WHERE r.attempt_id = a.id AND ${trustedPassSql('r')}
-            UNION ALL SELECT s.finished_at FROM official_submissions s WHERE s.attempt_id = a.id AND ${officialAcceptedSql('s')})) AS solved_at,
+          (SELECT MIN(e.observed_at) FROM problem_solve_evidence e WHERE e.attempt_id = a.id) AS solved_at,
+          EXISTS(SELECT 1 FROM problem_versions v WHERE v.problem_id = a.problem_id AND v.version = a.problem_version
+            AND json_extract(v.snapshot_json, '$.source') = 'custom_interview') AS intake,
           (SELECT r.status FROM runs r WHERE r.attempt_id = a.id AND r.code_hash = a.final_code_hash AND r.created_at <= a.ended_at
             AND r.status IN ${EXECUTED} ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1) AS final_run_status,
           EXISTS(SELECT 1 FROM official_submissions s WHERE s.attempt_id = a.id AND s.code_hash = a.final_code_hash

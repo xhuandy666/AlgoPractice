@@ -1,3 +1,7 @@
+import type { AuthoringRequest, AuthoringAiPreview, AuthoringAiResult } from './authoring-ai';
+import type { IntakeDraft, IntakeImage, IntakeRunEvidence } from './interview-intake';
+import type { ReviewRating } from './learning';
+import type { StressPersonalCase, StressCaseRun, StressCaseResult, StressFill, StressState, SaveStressConfigInput, SavedStressConfig, StressStart, StressResult, StressProgress } from './stress';
 import type { OfficialSubmitInput, OfficialSubmission } from './official';
 import type { RuntimeState } from './runtime';
 import type { AnswerFormat, AcmTestConfig, ExpectedOutputSource, PracticeSpec } from './answer-format';
@@ -51,6 +55,29 @@ export interface RunOptions { answerFormat?: 'function' | 'acm'; preparationToke
 export interface SelfTestOptions { args: import('../runner/types').WireValue[]; preparationToken?: string; requestId?: string; }
 export interface DraftOptions { answerFormat?: AnswerFormat; testConfig?: AcmTestConfig; expectedRevision?: number; }
 export interface DesktopBridge {
+  prepareAuthoringAi(request:AuthoringRequest):Promise<AuthoringAiPreview>;
+  runAuthoringAi(requestId:string):Promise<AuthoringAiResult>;
+  cancelAuthoringAi(requestId:string):Promise<void>;
+  beginIntake(problemId?:string):Promise<IntakeDraft>;
+  saveIntake(draft:IntakeDraft):Promise<IntakeDraft>;
+  discardIntake(id:string,revision:number):Promise<void>;
+  confirmIntake(id:string,revision:number):Promise<LibraryProblem>;
+  stageIntakeImage(draftId:string,bytes:Uint8Array):Promise<IntakeImage>;
+  pasteIntakeImage(draftId:string):Promise<IntakeImage|null>;
+  similarIntake(title:string,keywords:string[],excludeProblemId?:string):Promise<{id:string;title:string}[]>;
+  intakeRunEvidence(runId:string):Promise<IntakeRunEvidence|null>;
+  markIntakeSolved(runId:string):Promise<void>;
+  assessIntakeSamples(runId:string,requestId:string,rating:ReviewRating):Promise<ProblemReviewResult>;
+  selectStressNode(): Promise<string | null>;
+  stressPersonalCases(problemId: string, answerFormat: AnswerFormat): Promise<StressPersonalCase[]>;
+  fillStressCase(input: StressFill): Promise<StressPersonalCase>;
+  runStressCase(input: StressCaseRun): Promise<StressCaseResult>;
+  deleteStressCase(caseId: string): Promise<void>;
+  stressState(problemId: string, answerFormat: AnswerFormat, problemVersion?: string): Promise<StressState>;
+  saveStressConfig(input: SaveStressConfigInput): Promise<SavedStressConfig>;
+  startStress(input: StressStart): Promise<StressResult>;
+  stopStress(runId: string): Promise<void>;
+  onStressProgress(callback: (event: StressProgress) => void): () => void;
   submissionHistory(filter: SubmissionHistoryFilter): Promise<PageResult<SubmissionHistoryItem>>;
   submissionHistoryDetail(source: SubmissionHistorySource, id: string): Promise<SubmissionHistoryDetail>;
   saveSubmissionRemark(input: SaveSubmissionRemarkInput): Promise<SubmissionRemark>;

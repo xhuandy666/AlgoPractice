@@ -51,18 +51,16 @@ export interface TopicInsight {
   recommended: { id: string; title: string; difficulty: string }[];
 }
 export interface TopicInsights { language: Language; topics: TopicInsight[] }
-/** solvedProblems: distinct problems with a local run that passed the problem's own cases, or an official Accepted;
- * officialSolvedProblems counts only the latter. passedRuns likewise counts only passes on the problem's own cases. */
+/** solvedProblems: distinct problems solved through their local samples, official Accepted, or manual interview confirmation.
+ * officialSolvedProblems and passedRuns count official and local results respectively. */
 export interface ArchiveStatistics {
   activeMs: number; attempts: number; runs: number; passedRuns: number; reviewedItems: number;
   solvedProblems: number; officialSolvedProblems: number;
   days: ActivityDay[];
 }
-/** A practice completes when it first solves its problem (its own cases all pass locally, or an official Accepted).
- * Otherwise it completes when it is ended, if before that its final code ran without failing (or reached the official
- * judge) and no official judge rejected that code; most LeetCode problems cannot be judged locally, so for them a run and
- * the end are the signal. completedProblems counts distinct problems. */
-export type CompletionBlocker = 'failed' | 'unrun';
+/** A practice completes on its first solve. For other sources such as LeetCode without public tests, a clean final run
+ * followed by ending the practice also qualifies. Interview-source practices require a solve. */
+export type CompletionBlocker = 'failed' | 'unrun' | 'unconfirmed';
 export interface LearningDay {
   date: string; activeMs: number; completedProblems: number; reviewCount: number;
 }
@@ -72,9 +70,7 @@ export interface LearningDashboard {
   /** Totals over the same inclusive local-date window as days. */
   totals: { activeMs: number; completedProblems: number; activeDays: number };
 }
-export interface BackupSnapshotInfo {
-  schemaVersion: number; attachments: Attachment[]; mediaHashes: string[]; learningSettings: LearningSettings;
-}
+export type BackupSnapshotInfo = import('./maintenance').BackupSnapshot;
 
 
 /** Bounded list queries; full bodies remain available only through detail methods. */
@@ -83,12 +79,13 @@ export interface PageResult<T> { items: T[]; total: number; offset: number; limi
 export interface ProblemPageFilter extends PageRequest {
   search?: string; listId?: string; chapterId?: string; difficulty?: string; ids?: string[];
   support?: 'runnable' | 'reading'; language?: Language;
-  /** Practice state: never opened, opened at least once, solved (local all-pass or official Accepted), or due for review today. */
+  /** Practice state: never opened, opened at least once, solved, or due for review today. */
   practice?: PracticeState;
 }
 export type PracticeState = 'unpracticed' | 'practiced' | 'solved' | 'review-due';
-/** Distinct problems of a study list that were practiced or solved (local all-pass or official Accepted). */
+/** Distinct problems of a study list that were practiced or solved. */
 export interface ListProgress { total: number; practiced: number; solved: number }
+export type ProblemSolvedSource = 'intake-samples' | 'intake-manual';
 export interface ProblemListItem {
   id: string; version: string; createdAt: string; updatedAt: string;
   content: Pick<import('./library').ProblemContent, 'title' | 'difficulty' | 'tags' | 'source' | 'sourceUrl' | 'mode' | 'supportReason'> & { media?: { complete: boolean } };
@@ -97,7 +94,7 @@ export interface ProblemListItem {
     /** Raw C++ template evidence; historical pool snapshots may predate this projection. */
     cppTemplate?: boolean; cases: number; expected: boolean };
   listItem?: import('./library').StudyListItem;
-  practice?: { practiced: boolean; solved: boolean; reviewDue: boolean };
+  practice?: { practiced: boolean; solved: boolean; reviewDue: boolean; solvedSource?: ProblemSolvedSource };
 }
 export interface AttemptPageFilter extends PageRequest {
   problemId?: string; language?: Language; search?: string; state?: 'active' | 'ended';

@@ -20,6 +20,10 @@ const messages: Record<AiErrorCode, string> = {
   STALE_PATCH: '代码或题面已经改变，请重新分析后再应用建议。',
   REQUEST_CONFLICT: '该 AI 请求标识已用于另一份上下文，请创建新请求。',
   STORAGE: 'AI 记录未能保存，请保留数据目录并稍后重试。',
+  AUTHORING_INPUT_TOO_LARGE: '待发送内容超过 AI 请求大小上限，请缩短文字或减少截图后重试。',
+  AUTHORING_PREVIEW_EXPIRED: '发送预览已失效，请重新打开预览。',
+  AUTHORING_BUSY: '有太多 AI 请求正在准备或处理，请稍后重试。',
+  VISION_REJECTED: '模型未接受截图。可切换视觉模型、改贴文字，或继续离线填写。',
 };
 const validationMessages: Record<AiValidationReason, string> = {
   shape: 'AI 返回的回答格式不完整，暂时无法显示，请重试。',

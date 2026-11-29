@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, unlinkSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync, backup as sqliteBackup } from 'node:sqlite';
-import { integrityFailure } from './sqlite-integrity.ts';
-import { APPLICATION_ID, SCHEMA, SCHEMA_VERSION } from './schema.ts';
+import { integrityFailure, withReadOnlyDatabase } from './sqlite-integrity.ts';
+import { APPLICATION_ID, MIGRATE_V11_TO_V12, MIGRATE_V12_TO_V13, MIGRATE_V13_TO_V14, isUpgradeableSchema, SCHEMA, SCHEMA_VERSION } from './schema.ts';
 import { LearningRepository, defaultLearningSettings } from '../learning/repository.ts';
 import { archiveDateBoundary, localDateOf } from '../shared/archive-date.ts';
 import { pageBounds, pageResult, searchText, literalLike, SQL_ADAPTER_BIGINT, SQL_TRIM_WHITESPACE } from './pagination.ts';
@@ -13,20 +13,22 @@ import type { AdvanceReviewSessionInput, ProblemReviewAssessmentInput, ProblemRe
   ProblemReviewPreviewInput, ReviewAssessmentDraftInput, ReviewOpportunityFilter, ReviewPlanQuery,
   StartReviewSessionInput, SubmitReviewOpportunityInput } from '../shared/review-plan.ts';
 import { isLanguage, LANGUAGES, type Language } from '../shared/languages.ts';
-import { attemptCompletionsSql, officialAcceptedSql, trustedPassSql } from '../learning/verdicts.ts';
-import { assertAnswerFormat, validateAcmTestConfig, EXPECTED_OUTPUT_SOURCES, NATIVE_SPEC_VERSION, ACM_FREE_SPEC_VERSION, type AnswerFormat, type AcmTestConfig, type ExpectedOutputSource } from '../shared/answer-format.ts';
+import { attemptCompletionsSql, problemSolvedSourceSql, problemSolvedSql } from '../learning/verdicts.ts';
+import { acmCaseBytes, ACM_CASE_LIMIT, ACM_TEST_BYTES_LIMIT, defaultAcmTestConfig, assertAnswerFormat, validateAcmTestConfig, EXPECTED_OUTPUT_SOURCES, NATIVE_SPEC_VERSION, ACM_FREE_SPEC_VERSION, type AnswerFormat, type AcmTestConfig, type ExpectedOutputSource } from '../shared/answer-format.ts';
 import { SUBMISSION_REMARK_LIMIT, type SaveSubmissionRemarkInput, type SubmissionHistoryDetail, type SubmissionHistoryFilter,
   type SubmissionHistoryItem, type SubmissionHistorySource, type SubmissionRemark } from '../shared/submission-history.ts';
 import type { CompanyDataset, InterviewSession } from '../shared/interview.ts';
-import type { ActivitySampleInput, Attachment, BackupSnapshotInfo, ConfirmNoteInput, LearningSettingsInput, NoteFilter, SaveNoteInput } from '../shared/learning.ts';
+import type { ActivitySampleInput, Attachment, BackupSnapshotInfo, ConfirmNoteInput, LearningSettingsInput, NoteFilter, ReviewRating, SaveNoteInput } from '../shared/learning.ts';
+import { createIntakeFields, intakeSamplePassCount, previewIntake, validateIntakeFields, type IntakeDraft, type IntakeRunEvidence } from '../shared/interview-intake.ts';
 import type { AiRequestCompletion, AiRequestSeed } from '../shared/ai.ts';
 import type { BeginOfficialSubmissionInput, OfficialSubmission, OfficialSubmissionUpdate } from '../shared/official.ts';
+import { getStressInput, validateStressConfig, type StressPersonalCase, type StressReduction, type StressFill, type SaveStressConfigInput, type SavedStressConfig, type StressCounterexample, type StressState } from '../shared/stress.ts';
 import { officialProblemSlug, officialSubmissionUrl } from '../source/official-judge.ts';
 import type {
   CreateImportJobInput, ImportError, ImportItem, ImportItemSeed, ImportItemStatus,
   ImportItemUpdate, ImportJob, ImportJobStatus, ImportJobUpdate, LibraryProblem,
   ListChapter, ListRefreshPreview, ListSnapshotInput, ProblemContent, ProblemSource,
-  StudyList, StudyListItem,
+  StudyList, StudyListItem, StudyListSource,
 } from '../shared/library';
 
 export type { Language } from '../shared/languages.ts';
@@ -97,6 +99,7 @@ export interface Attempt {
   answerFormat: AnswerFormat;
   specVersion: string;
   finalTestConfig: AcmTestConfig | null;
+  intakeManualSolve?: { runId: string; confirmedAt: string };
 }
 
 export interface FinishAttemptInput {
@@ -161,7 +164,7 @@ function requireLanguage(language: Language): void {
   if (!isLanguage(language)) throw new Error('Unsupported language');
 }
 
-function requireSource(source: ProblemSource): void {
+function requireListSource(source: StudyListSource): void {
   if (!['local', 'leetcode-cn', 'file'].includes(source)) throw new Error('Unsupported problem source');
 }
 
@@ -171,9 +174,10 @@ function position(value: number): void {
 
 function normalizeProblem(input: ProblemContent): ProblemContent {
   const content = JSON.parse(json(input)) as ProblemContent;
-  requireText(content.id, 'problem id'); requireText(content.title, 'problem title'); requireSource(content.source);
+  requireText(content.id, 'problem id'); requireText(content.title, 'problem title');
+  if (content.source !== 'custom_interview') requireListSource(content.source);
   if (typeof content.difficulty !== 'string' || typeof content.description !== 'string'
-    || !['plain', 'html'].includes(content.descriptionFormat) || !['function', 'acm'].includes(content.mode)) {
+    || !['plain', 'html', 'markdown'].includes(content.descriptionFormat) || !['function', 'acm'].includes(content.mode)) {
     throw new Error('Invalid problem content');
   }
   if (content.acmCompare !== undefined && !['normalized', 'exact'].includes(content.acmCompare)) throw new Error('Invalid ACM comparator');
@@ -189,6 +193,8 @@ function normalizeProblem(input: ProblemContent): ProblemContent {
   }
   if (content.media && (typeof content.media.complete !== 'boolean' || !Array.isArray(content.media.missingUrls)
     || content.media.missingUrls.some((url) => typeof url !== 'string'))) throw new Error('Invalid media cache status');
+  if (content.source === 'custom_interview' && (content.descriptionFormat !== 'markdown' || !content.intake
+    || content.sourceId !== undefined || content.sourceUrl !== undefined)) throw new Error('面经题必须使用 Markdown 和本地来源元信息。');
   return content;
 }
 
@@ -200,7 +206,7 @@ function placeholderProblem(id: string, title: string, source: ProblemSource, so
 
 function normalizeList(input: ListSnapshotInput): ListSnapshotInput {
   const value = JSON.parse(json(input)) as ListSnapshotInput;
-  requireText(value.id, 'list id'); requireText(value.title, 'list title'); requireSource(value.source);
+  requireText(value.id, 'list id'); requireText(value.title, 'list title'); requireListSource(value.source);
   if (typeof value.membershipComplete !== 'boolean' || !Array.isArray(value.chapters) || !Array.isArray(value.items)) {
     throw new Error('List chapters, items and membership completeness are required');
   }
@@ -263,12 +269,62 @@ export function testConfigDigest(value: AcmTestConfig | null): string | null {
   return value === null ? null : hashCode(json(validateAcmTestConfig(value)));
 }
 
-function checkDatabase(db: DatabaseSync): void {
-  const header = db.prepare('PRAGMA application_id').get() as Row, version = db.prepare('PRAGMA user_version').get() as Row;
-  if (header.application_id !== APPLICATION_ID || version.user_version !== SCHEMA_VERSION) throw new Error('Unsupported backup schema version');
-  const integrity = db.prepare('PRAGMA integrity_check').all() as Row[];
+function databaseIdentity(db: DatabaseSync) {
+  return { applicationId: db.prepare('PRAGMA application_id').get()?.application_id, version: db.prepare('PRAGMA user_version').get()?.user_version };
+}
+
+function isNewDatabase(db: DatabaseSync, { applicationId, version }: ReturnType<typeof databaseIdentity>): boolean {
+  return version === 0 && applicationId === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
+}
+
+function checkDatabase(db: DatabaseSync, allowPrevious = false): number {
+  const { applicationId, version } = databaseIdentity(db);
+  if (applicationId !== APPLICATION_ID || (version !== SCHEMA_VERSION && !(allowPrevious && isUpgradeableSchema(version)))) throw new Error('Unsupported backup schema version');
+  const integrity = db.prepare('PRAGMA integrity_check').all();
   if (integrity.length !== 1 || integrity[0].integrity_check !== 'ok') throw integrityFailure();
-  if (db.prepare('PRAGMA foreign_key_check').all().length !== 0) throw new Error('SQLite foreign key check failed');
+  if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('SQLite foreign key check failed');
+  return version;
+}
+
+async function copyDatabaseSnapshot(sourcePath: string, target: string, allowPrevious = false): Promise<void> {
+  // A separate reader pins committed WAL data and avoids Node's first-step lock error on a write connection.
+  const source = new DatabaseSync(sourcePath, { readOnly: true });
+  try {
+    source.exec('PRAGMA busy_timeout = 5000; BEGIN;');
+    source.prepare('SELECT rootpage FROM sqlite_schema LIMIT 1').get();
+    await sqliteBackup(source, target);
+  } finally { source.close(); }
+  const verification = new DatabaseSync(target, { readOnly: true });
+  try { checkDatabase(verification, allowPrevious); } finally { verification.close(); }
+}
+
+function syncPath(path: string, mode: 'r' | 'r+' = 'r'): void {
+  const file = openSync(path, mode);
+  try { fsyncSync(file); } finally { closeSync(file); }
+}
+
+function migrateToCurrentSchema(db: DatabaseSync): void {
+  const { version } = databaseIdentity(db);
+  if (version === 11) db.exec(MIGRATE_V11_TO_V12);
+  if (version === 11 || version === 12) db.exec(MIGRATE_V12_TO_V13);
+  db.exec(MIGRATE_V13_TO_V14);
+  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  checkDatabase(db);
+}
+
+function intakeImageReferences(db: DatabaseSync): Pick<BackupSnapshotInfo, 'problemAssets' | 'draftAssets'> {
+  const problemAssets = db.prepare(`SELECT problem_id, snapshot_json FROM problem_versions
+    WHERE json_extract(snapshot_json, '$.source') = 'custom_interview'
+      AND json_array_length(snapshot_json, '$.intake.images') > 0 ORDER BY problem_id, version`)
+    .all().map(row => {
+      const content = normalizeProblem(JSON.parse(String(row.snapshot_json)));
+      return { problemId: String(row.problem_id), images: validateIntakeFields(createIntakeFields(content)).images };
+    });
+  const draftAssets = db.prepare(`SELECT id, problem_id, fields_json FROM intake_drafts
+    WHERE json_array_length(fields_json, '$.images') > 0 ORDER BY id`).all().map(row => ({
+      draftId: String(row.id), problemId: String(row.problem_id), images: validateIntakeFields(JSON.parse(String(row.fields_json))).images,
+    }));
+  return { problemAssets, draftAssets };
 }
 
 function historySource(value: unknown): SubmissionHistorySource {
@@ -299,10 +355,9 @@ export class PracticeStore {
     mkdirSync(dirname(this.dbPath), { recursive: true });
     this.#db = new DatabaseSync(this.dbPath);
     try {
-      const version = Number((this.#db.prepare('PRAGMA user_version').get() as Row).user_version);
-      const applicationId = Number((this.#db.prepare('PRAGMA application_id').get() as Row).application_id);
-      const fresh = version === 0 && applicationId === 0 && !this.#db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
-      // Databases from v0.91 and earlier are never read or changed: no migrations exist for that lineage.
+      const identity = databaseIdentity(this.#db);
+      const { applicationId, version } = identity;
+      const fresh = isNewDatabase(this.#db, identity);
       if (!fresh && (applicationId !== APPLICATION_ID || version !== SCHEMA_VERSION)) throw new Error(`Unsupported schema version: ${version}`);
       this.#db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
       if (fresh) {
@@ -323,6 +378,64 @@ export class PracticeStore {
       this.#db.close();
       this.#closed = true;
       throw error;
+    }
+  }
+
+  /** Run under the app lock before opening the live store. Publish the original committed WAL snapshot first. */
+  static async prepareDatabaseUpgrade(dbPath: string): Promise<void> {
+    const path = resolve(dbPath);
+    if (!existsSync(path)) return;
+    const upgradeRequired = withReadOnlyDatabase(path, probe => {
+      const identity = databaseIdentity(probe);
+      const { applicationId, version } = identity;
+      if ((applicationId === APPLICATION_ID && version === SCHEMA_VERSION) || isNewDatabase(probe, identity)) return false;
+      if (applicationId !== APPLICATION_ID || !isUpgradeableSchema(version)) throw new Error(`Unsupported schema version: ${version}`);
+      // Check the old file before any writable connection can checkpoint its WAL on failure.
+      checkDatabase(probe, true);
+      return true;
+    });
+    if (!upgradeRequired) return;
+
+    const db = new DatabaseSync(path);
+    let directory: string | undefined;
+    let backupPublished = false;
+    try {
+      db.exec('PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+      const { applicationId, version } = databaseIdentity(db);
+      if (applicationId === APPLICATION_ID && version === SCHEMA_VERSION) return;
+      if (applicationId !== APPLICATION_ID || !isUpgradeableSchema(version)) throw new Error(`Unsupported schema version: ${version}`);
+      directory = mkdtempSync(join(dirname(path), `before-schema-${SCHEMA_VERSION}-`));
+      const backup = join(directory, basename(path)), temporary = `${backup}.partial`;
+      // Hold the write reservation across the copy and migration, so both start from the same committed state.
+      await copyDatabaseSnapshot(path, temporary, true);
+      syncPath(temporary, 'r+');
+      renameSync(temporary, backup);
+      if (process.platform !== 'win32') { syncPath(directory); syncPath(dirname(path)); }
+      backupPublished = true;
+      migrateToCurrentSchema(db);
+      db.exec('COMMIT');
+    } finally {
+      try {
+        if (db.isTransaction) db.exec('ROLLBACK');
+      } finally {
+        db.close();
+        if (directory && !backupPublished) rmSync(directory, { recursive: true, force: true });
+      }
+    }
+  }
+
+  /** Upgrade a verified, isolated archive extraction before it replaces any live file. */
+  static migrateBackupSnapshot(snapshotPath: string): void {
+    const db = new DatabaseSync(resolve(snapshotPath));
+    try {
+      const { applicationId, version } = databaseIdentity(db);
+      if (applicationId !== APPLICATION_ID || !isUpgradeableSchema(version)) throw new Error('Unsupported backup schema version');
+      // The restore swaps only this database file, so commit into the main file, even if the archive used WAL mode.
+      db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; BEGIN IMMEDIATE');
+      migrateToCurrentSchema(db);
+      db.exec('COMMIT');
+    } finally {
+      try { if (db.isTransaction) db.exec('ROLLBACK'); } finally { db.close(); }
     }
   }
 
@@ -377,6 +490,138 @@ export class PracticeStore {
     return { id, version: selectedVersion as string, content, createdAt, updatedAt: (head?.updated_at ?? createdAt) as string };
   }
 
+  #intakeDraft(row: Row): IntakeDraft {
+    return { id: String(row.id), problemId: String(row.problem_id), baseVersion: typeof row.base_version === 'string' ? row.base_version : null,
+      revision: Number(row.revision), fields: validateIntakeFields(JSON.parse(String(row.fields_json))) };
+  }
+
+  getIntakeDraft(id: string): IntakeDraft | undefined {
+    requireText(id, '草稿标识');
+    const row = this.#db.prepare('SELECT * FROM intake_drafts WHERE id = ?').get(id) as Row | undefined;
+    return row && this.#intakeDraft(row);
+  }
+
+  listIntakeDrafts(): IntakeDraft[] {
+    return (this.#db.prepare('SELECT * FROM intake_drafts ORDER BY updated_at DESC, rowid DESC').all() as Row[]).map(row => this.#intakeDraft(row));
+  }
+
+  getInterviewImageReferences(): Pick<BackupSnapshotInfo, 'problemAssets' | 'draftAssets'> {
+    return intakeImageReferences(this.#db);
+  }
+
+  hasIntakeProblemImage(problemId: string, hash: string): boolean {
+    return Boolean(this.#db.prepare(`SELECT 1 FROM problem_versions v, json_each(v.snapshot_json, '$.intake.images') image
+      WHERE v.problem_id = ? AND json_extract(v.snapshot_json, '$.source') = 'custom_interview'
+        AND json_extract(image.value, '$.hash') = ? LIMIT 1`).get(problemId, hash));
+  }
+
+  beginIntake(problemId?: string): IntakeDraft {
+    return this.#transaction(() => {
+      const problem = problemId === undefined ? undefined : this.getProblem(problemId);
+      if (problemId !== undefined && problem?.content.source !== 'custom_interview') throw new Error('只可编辑已录入的面经题。');
+      const row = (problemId === undefined
+        ? this.#db.prepare('SELECT * FROM intake_drafts WHERE base_version IS NULL').get()
+        : this.#db.prepare('SELECT * FROM intake_drafts WHERE problem_id = ? AND base_version IS NOT NULL').get(problemId)) as Row | undefined;
+      if (row) return this.#intakeDraft(row);
+      const draft = { id: randomUUID(), problemId: problemId ?? `custom-${randomUUID()}`, baseVersion: problem?.version ?? null,
+        revision: 1, fields: createIntakeFields(problem?.content) };
+      this.#db.prepare('INSERT INTO intake_drafts VALUES (?, ?, ?, ?, ?, ?)')
+        .run(draft.id, draft.problemId, draft.baseVersion, draft.revision, json(draft.fields), new Date().toISOString());
+      return draft;
+    });
+  }
+
+  saveIntake(draft: IntakeDraft): IntakeDraft {
+    const fields = validateIntakeFields(draft.fields);
+    return this.#transaction(() => {
+      const current = this.#requireIntakeDraft(draft.id, draft.revision);
+      if (current.problemId !== draft.problemId || current.baseVersion !== draft.baseVersion) throw new Error('草稿目标不匹配。');
+      const serialized = json(fields);
+      if (serialized === json(current.fields)) return current;
+      this.#db.prepare('UPDATE intake_drafts SET revision = revision + 1, fields_json = ?, updated_at = ? WHERE id = ?')
+        .run(serialized, new Date().toISOString(), current.id);
+      return { ...current, revision: current.revision + 1, fields };
+    });
+  }
+
+  discardIntake(id: string, revision: number): void {
+    this.#transaction(() => {
+      const draft = this.getIntakeDraft(id);
+      if (!draft) return;
+      if (draft.revision !== revision) throw new Error('草稿已更新，请重新打开。');
+      this.#db.prepare('DELETE FROM intake_drafts WHERE id = ?').run(id);
+    });
+  }
+
+  #requireIntakeDraft(id: string, revision: number): IntakeDraft {
+    const draft = this.getIntakeDraft(id);
+    if (!draft || draft.revision !== revision) throw new Error('草稿已更新或已关闭，请重新打开。');
+    return draft;
+  }
+
+  getIntakeConfirmation(id: string, revision: number): LibraryProblem | undefined {
+    requireText(id, '草稿标识');
+    const receipt = this.#db.prepare('SELECT * FROM intake_confirmations WHERE draft_id = ?').get(id);
+    if (!receipt) return;
+    if (receipt.revision !== revision) throw new Error('此草稿已按另一个修订保存。');
+    return this.getProblem(String(receipt.problem_id), String(receipt.problem_version));
+  }
+
+  confirmIntake(id: string, revision: number, content: ProblemContent): LibraryProblem {
+    return this.#transaction(() => {
+      const prior = this.getIntakeConfirmation(id, revision);
+      if (prior) return prior;
+      const draft = this.#requireIntakeDraft(id, revision);
+      const current = this.getProblem(draft.problemId);
+      if ((current?.version ?? null) !== draft.baseVersion) throw new Error('题面已更新，请保留编辑内容后基于最新版本重新打开。');
+      const preview = previewIntake(draft.fields, draft.problemId);
+      if (!preview.canConfirm) throw new Error(preview.issues.join('\n'));
+      if (json(content) !== json(preview.content)) throw new Error('确认内容与已保存的草稿不匹配。');
+      const saved = this.upsertProblem(preview.content);
+      const at = new Date().toISOString();
+      this.#addIntakeToList(draft, at);
+      this.#db.prepare('INSERT INTO intake_confirmations VALUES (?, ?, ?, ?, ?)').run(id, revision, saved.id, saved.version, at);
+      this.#db.prepare('DELETE FROM intake_drafts WHERE id = ?').run(id);
+      return saved;
+    });
+  }
+
+  #addIntakeToList(draft: IntakeDraft, at: string): void {
+    const { list } = draft.fields;
+    if (list.kind === 'none') return;
+    const listId = list.kind === 'existing' ? list.id : `custom-list-${randomUUID()}`;
+    if (list.kind === 'new') {
+      this.#db.prepare("INSERT INTO study_lists VALUES (?, ?, 'local', NULL, 1, ?, ?)").run(listId, list.title.trim(), at, at);
+    } else {
+      if (!this.#db.prepare('SELECT 1 FROM study_lists WHERE id = ?').get(listId)) throw new Error('指定题单已不存在。');
+      if (this.#db.prepare('SELECT 1 FROM list_items WHERE list_id = ? AND problem_id = ?').get(listId, draft.problemId)) return;
+      this.#db.prepare('UPDATE study_lists SET revision = revision + 1, updated_at = ? WHERE id = ?').run(at, listId);
+    }
+    this.#db.prepare(`INSERT INTO list_items (list_id, item_key, problem_id, chapter_id, position)
+      SELECT ?, ?, ?, NULL, COALESCE(MAX(position) + 1, 0) FROM list_items WHERE list_id = ?`)
+      .run(listId, draft.problemId, draft.problemId, listId);
+  }
+
+  similarIntake(title: string, keywords: string[], excludeProblemId?: string): Array<{ id: string; title: string; source: ProblemSource }> {
+    const normalize = (word: string) => word.normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+    const query = normalize(searchText(title));
+    if (!Array.isArray(keywords) || keywords.length > 50 || keywords.some(keyword => typeof keyword !== 'string' || keyword.length > 64)) throw new Error('相似题关键词无效。');
+    const terms = [...new Set(keywords.map(normalize).filter(term => term.length >= 2))];
+    if (query.length < 2 && !terms.length) return [];
+    const rows = this.#db.prepare(`SELECT h.problem_id, json_extract(v.snapshot_json, '$.title') AS title,
+      json_extract(v.snapshot_json, '$.source') AS source, json_extract(v.snapshot_json, '$.tags') AS tags
+      FROM library_problem_heads h JOIN problem_versions v ON v.problem_id = h.problem_id AND v.version = h.version
+      WHERE h.problem_id <> ?`).all(excludeProblemId ?? '') as Row[];
+    return rows.flatMap(row => {
+      if (typeof row.title !== 'string') return [];
+      const normalized = normalize(row.title), tags = JSON.parse(String(row.tags ?? '[]'));
+      const titleScore = query.length < 2 ? 0 : normalized === query ? 20 : normalized.length >= 2 && (normalized.includes(query) || query.includes(normalized)) ? 8 : 0;
+      const tagSet = new Set(Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === 'string').map(normalize) : []);
+      const score = terms.reduce((sum, term) => sum + (normalized.includes(term) ? 3 : tagSet.has(term) ? 1 : 0), titleScore);
+      return score > 0 ? [{ score, result: { id: String(row.problem_id), title: row.title, source: row.source as ProblemSource } }] : [];
+    }).sort((left, right) => right.score - left.score || left.result.id.localeCompare(right.result.id)).slice(0, 8).map(item => item.result);
+  }
+
   /** Complete identity set for company-import membership checks; no content projection. */
   listProblemIds(): string[] {
     return (this.#db.prepare('SELECT problem_id FROM library_problem_heads ORDER BY rowid').all() as Row[]).map(row => row.problem_id as string);
@@ -420,7 +665,7 @@ export class PracticeStore {
     if (search) { clauses.push("(problem_id LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR EXISTS(SELECT 1 FROM json_each(tags_json) WHERE value LIKE ? ESCAPE '\\'))"); values.push(literalLike(search), literalLike(search), literalLike(search)); }
     if (filter.practice !== undefined) {
       if (!['unpracticed', 'practiced', 'solved', 'review-due'].includes(filter.practice)) throw new Error('Invalid practice state filter');
-      clauses.push({ unpracticed: 'NOT practiced', practiced: 'practiced', solved: 'solved', 'review-due': 'review_due' }[filter.practice]);
+      clauses.push({ unpracticed: 'NOT practiced', practiced: 'practiced', solved: 'solved_source IS NOT NULL', 'review-due': 'review_due' }[filter.practice]);
     }
     if (filter.difficulty) { clauses.push("CASE lower(difficulty) WHEN 'easy' THEN '简单' WHEN 'medium' THEN '中等' WHEN 'hard' THEN '困难' ELSE difficulty END = ?"); values.push(filter.difficulty); }
     const template = filter.language ? `has_${filter.language}` : `(${LANGUAGES.map(language => `has_${language}`).join(' OR ')})`;
@@ -437,7 +682,8 @@ export class PracticeStore {
       json_extract(v.snapshot_json, '$.sourceUrl') AS source_url, json_extract(v.snapshot_json, '$.supportReason') AS support_reason,
       COALESCE(json_extract(v.snapshot_json, '$.mode'), 'function') AS mode,
       json_extract(v.snapshot_json, '$.media.complete') AS media_complete,
-      length(trim(COALESCE(json_extract(v.snapshot_json, '$.description'), ''), ${SQL_TRIM_WHITESPACE})) > 0 AS has_statement,
+      (length(trim(COALESCE(json_extract(v.snapshot_json, '$.description'), ''), ${SQL_TRIM_WHITESPACE})) > 0
+        OR COALESCE(json_array_length(v.snapshot_json, '$.intake.images'), 0) > 0) AS has_statement,
       COALESCE(json_type(v.snapshot_json, '$.adapter') = 'object', 0) AS has_adapter,
       length(trim(COALESCE(json_extract(v.snapshot_json, '$.starter.python'), ''), ${SQL_TRIM_WHITESPACE})) > 0 AS has_python,
       length(trim(COALESCE(json_extract(v.snapshot_json, '$.starter.java'), ''), ${SQL_TRIM_WHITESPACE})) > 0 AS has_java,
@@ -447,9 +693,12 @@ export class PracticeStore {
       length(trim(COALESCE(json_extract(v.snapshot_json, '$.starter.cpp'), ''), ${SQL_TRIM_WHITESPACE})) > 0
         AND (json_extract(v.snapshot_json, '$.mode') = 'acm' OR NOT ${SQL_ADAPTER_BIGINT}) AS has_cpp,
       COALESCE(json_array_length(v.snapshot_json, '$.cases'), 0) AS case_count,
-      NOT EXISTS(SELECT 1 FROM json_each(v.snapshot_json, '$.cases') c WHERE json_type(c.value, '$.expected') IS NULL) AS has_expected,
+      CASE WHEN json_extract(v.snapshot_json, '$.source') = 'custom_interview'
+        THEN EXISTS(SELECT 1 FROM json_each(v.snapshot_json, '$.cases') c WHERE json_type(c.value, '$.expected') IS NOT NULL)
+        ELSE NOT EXISTS(SELECT 1 FROM json_each(v.snapshot_json, '$.cases') c WHERE json_type(c.value, '$.expected') IS NULL)
+      END AS has_expected,
       EXISTS(SELECT 1 FROM attempts a WHERE a.problem_id = h.problem_id) AS practiced,
-      (EXISTS(SELECT 1 FROM runs r JOIN attempts a ON a.id = r.attempt_id WHERE a.problem_id = h.problem_id AND ${trustedPassSql('r')}) OR EXISTS(SELECT 1 FROM official_submissions s JOIN attempts a ON a.id = s.attempt_id WHERE a.problem_id = h.problem_id AND ${officialAcceptedSql('s')})) AS solved,
+      ${problemSolvedSourceSql('h.problem_id')} AS solved_source,
       -- Due today exactly as the review plan counts it: active, due and any deferral before today's learning-day end, not yet assessed today.
       EXISTS(SELECT 1 FROM problem_review_plans rp WHERE rp.problem_id = h.problem_id AND rp.suspended = 0 AND rp.due_at IS NOT NULL AND rp.due_at < ?
         AND (rp.scheduled_at IS NULL OR rp.scheduled_at < ?) AND NOT EXISTS(SELECT 1 FROM problem_review_day_assessments d WHERE d.problem_id = h.problem_id AND d.learning_date = ?)) AS review_due
@@ -473,10 +722,11 @@ export class PracticeStore {
           source: row.source as ProblemSource, mode: row.mode as ProblemContent['mode'], ...(row.source_url ? { sourceUrl: row.source_url as string } : {}),
           ...(supportReason ? { supportReason } : {}), ...(row.media_complete !== null ? { media: { complete: Boolean(row.media_complete) } } : {}) },
         capabilities: { statement, adapter, ...templates, cppTemplate: Boolean(row.has_cpp_template), cases: row.case_count as number, expected },
-        practice: { practiced: Boolean(row.practiced), solved: Boolean(row.solved), reviewDue: Boolean(row.review_due) },
+        practice: { practiced: Boolean(row.practiced), solved: row.solved_source !== null, reviewDue: Boolean(row.review_due),
+          ...(row.solved_source === 'intake-samples' || row.solved_source === 'intake-manual' ? { solvedSource: row.solved_source } : {}) },
         capability: { canRun, level: canRun ? expected ? 'sample-verified' : 'execution-only' : statement ? 'statement-only' : 'link-only',
           label: canRun ? expected ? statement ? '本地可运行' : '本地可运行 · 缺题面' : '可运行 · 仅显示输出' : statement ? '题面可读' : '仅链接',
-          reason: canRun ? expected ? '使用已缓存的本地用例，结果不等同于官方 AC。' : '用例缺少完整的可信期望值，仅展示实际输出。' : unsupportedCpp ? 'C++ 本地函数适配暂不支持此签名中的类型；可保存代码，或使用 ACM 自定义输入输出练习。' : supportReason || '题面、函数签名、语言模板或用例尚未准备完整。' },
+          reason: canRun ? expected ? row.source === 'custom_interview' ? '使用人工确认的本地面经样例，缺少期望的样例只展示输出。' : '使用已缓存的本地用例，结果不等同于官方 AC。' : '用例缺少完整的可信期望值，仅展示实际输出。' : unsupportedCpp ? 'C++ 本地函数适配暂不支持此签名中的类型；可保存代码，或使用 ACM 自定义输入输出练习。' : supportReason || '题面、函数签名、语言模板或用例尚未准备完整。' },
         ...(filter.listId ? { listItem: { key: row.item_key as string, problemId: row.problem_id as string, position: row.position as number,
           ...(row.chapter_id !== null ? { chapterId: row.chapter_id as string } : {}) } } : {}) };
     }), total, bounds);
@@ -486,7 +736,7 @@ export class PracticeStore {
   listProgress(): Record<string, ListProgress> {
     const rows = this.#db.prepare(`SELECT li.list_id AS list_id, COUNT(DISTINCT li.problem_id) AS total,
       COUNT(DISTINCT CASE WHEN EXISTS(SELECT 1 FROM attempts a WHERE a.problem_id = li.problem_id) THEN li.problem_id END) AS practiced,
-      COUNT(DISTINCT CASE WHEN (EXISTS(SELECT 1 FROM runs r JOIN attempts a ON a.id = r.attempt_id WHERE a.problem_id = li.problem_id AND ${trustedPassSql('r')}) OR EXISTS(SELECT 1 FROM official_submissions s JOIN attempts a ON a.id = s.attempt_id WHERE a.problem_id = li.problem_id AND ${officialAcceptedSql('s')})) THEN li.problem_id END) AS solved
+      COUNT(DISTINCT CASE WHEN ${problemSolvedSql('li.problem_id')} THEN li.problem_id END) AS solved
       FROM list_items li GROUP BY li.list_id`).all() as Row[];
     return Object.fromEntries(rows.map(row => [String(row.list_id), { total: Number(row.total), practiced: Number(row.practiced), solved: Number(row.solved) }]));
   }
@@ -514,8 +764,9 @@ export class PracticeStore {
         OR EXISTS(SELECT 1 FROM activity_samples s WHERE s.attempt_id = summaries.id AND s.duration_ms > 0 AND s.occurred_at > ?
           AND julianday(s.occurred_at) - s.duration_ms / 86400000.0 < julianday(?))
         OR EXISTS(SELECT 1 FROM runs r WHERE r.attempt_id = summaries.id AND r.created_at >= ? AND r.created_at < ?)
+        OR EXISTS(SELECT 1 FROM intake_manual_solves m WHERE m.attempt_id = summaries.id AND m.confirmed_at >= ? AND m.confirmed_at < ?)
         OR EXISTS(SELECT 1 FROM problem_review_events e WHERE e.attempt_id = summaries.id AND e.kind = 'review' AND e.learning_date = ?))`);
-      values.push(start, end, start, end, start, end, start, end, filter.learningDate);
+      values.push(start, end, start, end, start, end, start, end, start, end, filter.learningDate);
     }
     const cte = `WITH summaries AS (SELECT a.id, a.problem_id, a.language, a.problem_version, a.mode, a.started_at,
       a.draft_scope_id, a.ended_at, a.final_code_hash, a.final_draft_revision, a.final_last_run_id,
@@ -652,7 +903,7 @@ export class PracticeStore {
     const items = (this.#db.prepare('SELECT * FROM list_items WHERE list_id = ? ORDER BY position, rowid').all(id) as Row[])
       .map((item): StudyListItem => ({ key: item.item_key as string, problemId: item.problem_id as string,
         ...(item.chapter_id === null ? {} : { chapterId: item.chapter_id as string }), position: item.position as number }));
-    return { id, title: row.title as string, source: row.source as ProblemSource,
+    return { id, title: row.title as string, source: row.source as StudyListSource,
       ...(row.source_url === null ? {} : { sourceUrl: row.source_url as string }), chapters, items,
       revision: row.revision as number, createdAt: row.created_at as string, updatedAt: row.updated_at as string };
   }
@@ -716,7 +967,7 @@ export class PracticeStore {
   }
 
   createImportJob(input: CreateImportJobInput): ImportJob {
-    requireText(input.title, 'import title'); requireText(input.input, 'import input'); requireSource(input.source);
+    requireText(input.title, 'import title'); requireText(input.input, 'import input'); requireListSource(input.source);
     if (!Array.isArray(input.items)) throw new Error('Import items are required');
     const deduplicated = new Map<string, ImportItemSeed>();
     for (const raw of input.items) {
@@ -901,6 +1152,7 @@ export class PracticeStore {
       const previous = this.getDraft(input.problemId, input.language, scopeId, input.answerFormat);
       const specVersion = input.specVersion ?? previous?.specVersion ?? (answerFormat === this.#nativeFormat(input.problemId) ? NATIVE_SPEC_VERSION : ACM_FREE_SPEC_VERSION);
       requireText(specVersion, 'spec version');
+      if (testConfig) this.#checkPersonalCapacity(this.stressPersonalCases(input.problemId, answerFormat), testConfig);
       const configJson = json(testConfig ?? previous?.testConfig ?? null);
       const active = this.getActiveAttempt(input.problemId, input.language, 'practice', scopeId, answerFormat);
       if (active && active.specVersion !== specVersion) throw new Error('Draft specification does not match its active attempt');
@@ -920,6 +1172,135 @@ export class PracticeStore {
     });
   }
 
+  getStressState(problemId: string, answerFormat: AnswerFormat, problemVersion?: string): StressState {
+    requireText(problemId, 'problemId');
+    assertAnswerFormat(answerFormat);
+    const config = this.#db.prepare('SELECT revision, config_json FROM stress_configs WHERE problem_id = ? AND answer_format = ?').get(problemId, answerFormat);
+    const counterexample = this.#db.prepare(`SELECT counterexample_json FROM stress_counterexamples
+      WHERE problem_id = ? AND answer_format = ? AND (? IS NULL OR problem_version = ?)
+      ORDER BY (problem_version = (SELECT version FROM library_problem_heads WHERE problem_id = ?)) DESC, rowid DESC LIMIT 1`)
+      .get(problemId, answerFormat, problemVersion ?? null, problemVersion ?? null, problemId);
+    return {
+      config: config ? { revision: Number(config.revision), config: validateStressConfig(JSON.parse(String(config.config_json))) } : null,
+      counterexample: counterexample ? JSON.parse(String(counterexample.counterexample_json)) : null,
+    };
+  }
+
+  getStressCounterexampleById(problemId: string, answerFormat: AnswerFormat, runId: string): StressCounterexample | undefined {
+    const row = this.#db.prepare('SELECT counterexample_json FROM stress_counterexamples WHERE problem_id = ? AND answer_format = ? AND run_id = ?')
+      .get(problemId, answerFormat, runId);
+    return row ? JSON.parse(String(row.counterexample_json)) : undefined;
+  }
+
+  saveStressConfig(input: SaveStressConfigInput): SavedStressConfig {
+    const { problemId, answerFormat, expectedRevision } = input;
+    requireText(problemId, 'problemId');
+    assertAnswerFormat(answerFormat);
+    position(expectedRevision);
+    const config = validateStressConfig(input.config);
+    const serialized = json(config);
+    return this.#transaction(() => {
+      const previous = this.#db.prepare('SELECT revision, config_json FROM stress_configs WHERE problem_id = ? AND answer_format = ?').get(problemId, answerFormat);
+      const revision = Number(previous?.revision ?? 0);
+      if (previous?.config_json === serialized) return { revision, config };
+      if (expectedRevision !== revision) throw new Error('对拍配置已更新，请重新加载。');
+      this.#db.prepare(`INSERT INTO stress_configs VALUES (?, ?, ?, ?)
+        ON CONFLICT(problem_id, answer_format) DO UPDATE SET revision = excluded.revision, config_json = excluded.config_json`)
+        .run(problemId, answerFormat, revision + 1, serialized);
+      return { revision: revision + 1, config };
+    });
+  }
+
+  saveStressReduction(problemId: string, format: AnswerFormat, sourceRunId: string, reduction: StressReduction) {
+    this.#transaction(() => {
+      const original = this.getStressCounterexampleById(problemId, format, sourceRunId);
+      if (!original) throw new Error('原反例已更新，请重新读取。');
+      const updated = json({ ...original, reduction });
+      if (Buffer.byteLength(updated) > 16 * 1024 * 1024) throw new Error('反例记录过大。');
+      this.#db.prepare('UPDATE stress_counterexamples SET counterexample_json=? WHERE run_id=?').run(updated, sourceRunId);
+    });
+  }
+
+  stressPersonalCases(problemId: string, format: AnswerFormat): StressPersonalCase[] {
+    requireText(problemId, 'problemId'); assertAnswerFormat(format);
+    return this.#db.prepare('SELECT case_json FROM stress_personal_cases WHERE problem_id=? AND answer_format=? ORDER BY rowid')
+      .all(problemId, format).map(row => JSON.parse(String(row.case_json)) as StressPersonalCase);
+  }
+
+  #checkPersonalCapacity(cases: StressPersonalCase[], ordinary?: AcmTestConfig) {
+    if (!cases.length) return;
+    let bytes = 0;
+    for (const item of cases) {
+      bytes += typeof item.input.stdin === 'string' && typeof item.expected === 'string'
+        ? acmCaseBytes({ stdin:item.input.stdin, expected:item.expected }) : Buffer.byteLength(json([item.input.args, item.expected]));
+    }
+    if (ordinary) for (const item of ordinary.cases) bytes += acmCaseBytes(item);
+    if (cases.length + (ordinary?.cases.length ?? 0) > ACM_CASE_LIMIT || bytes > ACM_TEST_BYTES_LIMIT)
+      throw new Error('现有测试与个人用例合计最多 50 组、1 MiB，请先移除不需要的用例。');
+  }
+
+  fillStressCase(input: StressFill): StressPersonalCase {
+    const { problemId, answerFormat, sourceRunId, problemVersion, useReduced } = input;
+    return this.#transaction(() => {
+      const item = this.getStressState(problemId, answerFormat).counterexample;
+      if (!item || item.runId !== sourceRunId || item.snapshot.problemVersion !== problemVersion) throw new Error('反例或题面版本已变化，请重新核对。');
+      const saved = useReduced ? item.reduction : item;
+      if (!saved || saved.oracle.status !== 'completed' || saved.oracle.actual === undefined) throw new Error('未找到已验证的参考输出。');
+      const wire = useReduced ? item.reduction!.input : getStressInput(item);
+      const expected = saved.oracle.actual;
+      const { config, adapter, acmCompare } = item.snapshot;
+      const id = 'stress-case-' + hashCode(json([sourceRunId, useReduced, wire, expected]));
+      const result: StressPersonalCase = { id, problemId, answerFormat, problemVersion, sourceRunId, useReduced, input:wire, expected,
+        timeoutMs:config.timeoutMs, oracleLanguage:config.oracleLanguage, oracleSource:config.oracleSource, comparison:config.comparison, acmCompare, adapter };
+      const existing = this.stressPersonalCases(problemId, answerFormat);
+      const found = existing.find(c => c.id === id);
+      if (found) return found;
+      const all = [...existing, result];
+      this.#checkPersonalCapacity(all);
+      if (answerFormat === 'acm') {
+        const content = this.getProblem(problemId, problemVersion);
+        if (!content) throw new Error('题面版本不存在。');
+        const ordinary = this.getDraft(problemId, input.language, input.scopeId, 'acm')?.testConfig ?? defaultAcmTestConfig(content.content);
+        this.#checkPersonalCapacity(all, ordinary);
+        // Personal cases are shared by this problem's ACM drafts. Protect the other languages and scopes as well.
+        const others = this.#db.prepare("SELECT test_config_json FROM drafts WHERE problem_id=? AND answer_format='acm' AND test_config_json!='null'").all(problemId);
+        for (const row of others) this.#checkPersonalCapacity(all, validateAcmTestConfig(JSON.parse(String(row.test_config_json))));
+      }
+      this.#db.prepare('INSERT INTO stress_personal_cases (id,problem_id,problem_version,answer_format,case_json) VALUES (?,?,?,?,?)')
+        .run(id, problemId, problemVersion, answerFormat, json(result));
+      return result;
+    });
+  }
+
+  deleteStressCase(id: string) {
+    requireText(id, 'caseId');
+    this.#db.prepare('DELETE FROM stress_personal_cases WHERE id=?').run(id);
+  }
+
+  saveStressCounterexample(counterexample: StressCounterexample): void {
+    const { runId, snapshot } = counterexample;
+    const { problemId, problemVersion, answerFormat } = snapshot;
+    requireText(runId, 'runId');
+    requireText(problemId, 'problemId');
+    requireText(problemVersion, 'problemVersion');
+    assertAnswerFormat(answerFormat);
+    const serialized = json(counterexample);
+    if (Buffer.byteLength(serialized) > 16 * 1024 * 1024) throw new Error('对拍反例快照过大。');
+    const snapshotHash = hashCode(serialized);
+    this.#transaction(() => {
+      const previous = this.#db.prepare('SELECT snapshot_hash FROM stress_counterexample_receipts WHERE run_id = ?').get(runId);
+      if (previous) {
+        if (previous.snapshot_hash !== snapshotHash) throw new Error('对拍反例快照不可修改。');
+        return;
+      }
+      this.#db.prepare('INSERT INTO stress_counterexample_receipts VALUES (?, ?)').run(runId, snapshotHash);
+      this.#db.prepare(`INSERT INTO stress_counterexamples VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(problem_id, answer_format, problem_version) DO UPDATE SET
+          run_id = excluded.run_id, counterexample_json = excluded.counterexample_json`)
+        .run(problemId, answerFormat, problemVersion, runId, serialized);
+    });
+  }
+
   /** When this practice counted as completed (see LearningDay); otherwise why its end does not count. */
   attemptCompletion(id: string): { completedAt: string | null; notCountedBecause: CompletionBlocker | null } {
     const row = this.#db.prepare(`SELECT completed_at, end_blocker FROM (${attemptCompletionsSql('a.id = ?')})`).get(id) as Row | undefined;
@@ -928,9 +1309,10 @@ export class PracticeStore {
   }
 
   getAttempt(id: string): Attempt | undefined {
-    const row = this.#db.prepare(`SELECT a.*, p.snapshot_json,
+    const row = this.#db.prepare(`SELECT a.*, p.snapshot_json, m.run_id AS manual_run_id, m.confirmed_at AS manually_solved_at,
       EXISTS(SELECT 1 FROM active_attempts current WHERE current.attempt_id = a.id) AS is_active FROM attempts a
       JOIN problem_versions p ON p.problem_id = a.problem_id AND p.version = a.problem_version
+      LEFT JOIN intake_manual_solves m ON m.attempt_id = a.id
       WHERE a.id = ?`).get(id) as Row | undefined;
     return row ? {
       id: row.id as string, problemId: row.problem_id as string, language: row.language as Language,
@@ -943,6 +1325,7 @@ export class PracticeStore {
       isActive: row.is_active === 1,
       answerFormat: row.answer_format as AnswerFormat, specVersion: row.spec_version as string,
       finalTestConfig: JSON.parse(row.final_test_config_json as string),
+      ...(row.manual_run_id ? { intakeManualSolve: { runId: String(row.manual_run_id), confirmedAt: String(row.manually_solved_at) } } : {}),
     } : undefined;
   }
 
@@ -1319,8 +1702,78 @@ export class PracticeStore {
         .run(completion.status, result, new Date().toISOString(), completion.runtimeVersion ?? existing.runtimeVersion, id);
       // Solving a problem in practice enters it into review, like an official Accepted. Interviews offer that themselves.
       if (completion.status === 'passed' && existing.expectedOutputSource === 'native-samples'
-        && this.#db.prepare('SELECT mode FROM attempts WHERE id = ?').get(existing.attemptId)?.mode === 'practice') this.#learning.addProblemReview(existing.problemId);
+        && this.#db.prepare('SELECT mode FROM attempts WHERE id = ?').get(existing.attemptId)?.mode === 'practice'
+        && this.getProblem(existing.problemId, existing.problemVersion)?.content.source !== 'custom_interview') this.#learning.addProblemReview(existing.problemId);
       return this.#readRun(id)!;
+    });
+  }
+
+  #intakeRunProof(runId: string): { run: StoredRun; attempt: Attempt; evidence: IntakeRunEvidence } | undefined {
+    requireText(runId, '运行标识');
+    const run = this.#readRun(runId);
+    if (!run || run.specVersion !== NATIVE_SPEC_VERSION || !run.finishedAt) return;
+    const attempt = this.getAttempt(run.attemptId);
+    const content = this.getProblem(run.problemId, run.problemVersion)?.content;
+    if (attempt?.mode !== 'practice' || content?.source !== 'custom_interview' || content.mode !== run.answerFormat || !content.cases.length) return;
+    const tests = run.testSnapshot;
+    if (!tests || typeof tests !== 'object' || Array.isArray(tests) || json(tests.cases ?? null) !== json(content.cases)
+      || (content.mode === 'acm' && tests.acmCompare !== (content.acmCompare ?? 'normalized'))) return;
+    const result = run.result;
+    if (!result || typeof result !== 'object' || Array.isArray(result) || result.status !== run.status || !Array.isArray(result.caseResults)) return;
+    const caseResults = result.caseResults.flatMap(item => item && typeof item === 'object' && !Array.isArray(item)
+      && typeof item.index === 'number' && typeof item.status === 'string' ? [{ index: item.index, status: item.status }] : []);
+    if (caseResults.length !== result.caseResults.length || caseResults.length !== content.cases.length) return;
+    if (run.status === 'passed' && run.expectedOutputSource === 'native-samples') {
+      const expectedPassed = intakeSamplePassCount(content, { status: run.status, caseResults });
+      if (expectedPassed > 0) return { run, attempt, evidence: { kind: 'samples', expectedPassed } };
+    }
+    if (run.status === 'completed' && run.expectedOutputSource === 'none'
+      && content.cases.every(test => !Object.hasOwn(test, 'expected'))
+      && caseResults.every((item, index) => item.index === index && item.status === 'completed')) {
+      return { run, attempt, evidence: { kind: 'manual', casesCompleted: caseResults.length } };
+    }
+  }
+
+  intakeRunEvidence(runId: string): IntakeRunEvidence | null {
+    return this.#intakeRunProof(runId)?.evidence ?? null;
+  }
+
+  markIntakeSolved(runId: string): void {
+    requireText(runId, '运行标识');
+    this.#transaction(() => {
+      if (this.#db.prepare('SELECT 1 FROM intake_manual_solves WHERE run_id = ?').get(runId)) return;
+      const proof = this.#intakeRunProof(runId);
+      if (!proof || proof.evidence.kind !== 'manual') throw new Error('请先正常运行无期望输出的原始面经样例。');
+      const { run, attempt } = proof;
+      const current = attempt.endedAt ? null : this.getDraft(run.problemId, run.language, attempt.draftScopeId, run.answerFormat);
+      if ((attempt.endedAt ? attempt.finalCodeHash : current?.codeHash) !== run.codeHash
+        || (current?.testConfigDigest && current.testConfigDigest !== run.testConfigDigest)
+        || (attempt.finalTestConfig && testConfigDigest(attempt.finalTestConfig) !== run.testConfigDigest)) {
+        throw new Error('代码或样例已变化，请重新运行后确认。');
+      }
+      const at = new Date().toISOString();
+      this.#db.prepare('INSERT INTO intake_manual_solves VALUES (?, ?, ?, ?, ?) ON CONFLICT(problem_id) DO NOTHING')
+        .run(run.problemId, run.problemVersion, attempt.id, run.id, at);
+      this.#learning.addProblemReview(run.problemId, at);
+    });
+  }
+
+  assessIntakeSamples(runId: string, requestId: string, rating: ReviewRating) {
+    requireText(requestId, '自评请求标识');
+    return this.#transaction(() => {
+      const prior = this.#learning.getProblemReviewRequest(requestId);
+      if (prior) {
+        if (prior.event.intakeEvidence?.runId !== runId || prior.event.rating !== rating) throw new Error('同一自评请求标识已用于不同输入。');
+        return prior;
+      }
+      const proof = this.#intakeRunProof(runId);
+      if (!proof || proof.evidence.kind !== 'samples') throw new Error('请先通过原始面经样例。');
+      if (this.#db.prepare('SELECT 1 FROM intake_sample_reviews WHERE run_id = ?').get(runId)) throw new Error('本次样例运行已记录自评。');
+      const { run, attempt, evidence } = proof;
+      const { event } = this.#learning.recordProblemReview({ requestId, problemId: run.problemId, attemptId: attempt.id, rating });
+      this.#db.prepare('INSERT INTO intake_sample_reviews VALUES (?, ?, ?, ?, ?)')
+        .run(event.id, run.problemId, run.problemVersion, runId, evidence.expectedPassed);
+      return this.#learning.getProblemReviewRequest(requestId)!;
     });
   }
 
@@ -1469,13 +1922,14 @@ export class PracticeStore {
   static inspectBackupSnapshot(snapshotPath: string): BackupSnapshotInfo {
     const db = new DatabaseSync(resolve(snapshotPath), { readOnly: true });
     try {
-      checkDatabase(db);
+      const schemaVersion = checkDatabase(db, true);
       const mediaHashes = new Set<string>();
       for (const row of db.prepare('SELECT snapshot_json FROM problem_versions').all() as Row[]) {
         for (const match of (row.snapshot_json as string).matchAll(/algopractice:\/\/app\/media\/([a-f0-9]{64})(?![a-f0-9])/g)) mediaHashes.add(match[1]);
       }
       const learning = new LearningRepository(db, () => { throw new Error('Backup snapshot is read-only'); });
-      return { schemaVersion: SCHEMA_VERSION, attachments: learning.listAttachmentReferences(), mediaHashes: [...mediaHashes].sort(), learningSettings: learning.getLearningSettings() };
+      return { schemaVersion, attachments: learning.listAttachmentReferences(), mediaHashes: [...mediaHashes].sort(), learningSettings: learning.getLearningSettings(),
+        ...(schemaVersion >= 14 ? intakeImageReferences(db) : {}) };
     } finally { db.close(); }
   }
 
@@ -1486,25 +1940,15 @@ export class PracticeStore {
     if (target === this.dbPath || existsSync(target)) throw new Error('Backup destination must not exist');
     mkdirSync(dirname(target), { recursive: true });
     const temporary = `${target}.${randomUUID()}.partial`;
-    let source: DatabaseSync | null = null;
     this.#backupsInFlight++;
     try {
-      // A separate reader avoids Node 24's first-step lock error on a writing connection.
-      // Pin the committed WAL snapshot so later edits cannot restart this copy.
-      source = new DatabaseSync(this.dbPath, { readOnly: true });
-      source.exec('PRAGMA busy_timeout = 5000; BEGIN;');
-      source.prepare('SELECT rootpage FROM sqlite_schema LIMIT 1').get();
-      await sqliteBackup(source, temporary);
-      const verification = new DatabaseSync(temporary, { readOnly: true });
-      try { checkDatabase(verification); } finally { verification.close(); }
+      await copyDatabaseSnapshot(this.dbPath, temporary);
       // Atomic publication without overwriting a file created by a concurrent request.
       linkSync(temporary, target);
       return target;
     } finally {
-      try { source?.close(); } finally {
-        this.#backupsInFlight--;
-        if (existsSync(temporary)) unlinkSync(temporary);
-      }
+      this.#backupsInFlight--;
+      if (existsSync(temporary)) unlinkSync(temporary);
     }
   }
 
