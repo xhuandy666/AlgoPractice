@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
 import type { Language, ProblemAdapter } from '../runner/types';
 import type { DesktopBridge } from '../shared/bridge';
 import { LANGUAGES, languageLabel } from '../shared/languages';
@@ -88,14 +88,14 @@ function Observation({ label, observation, format }: { label: string; observatio
 
 type ExampleView = { input: StressInput; candidate: StressObservation; oracle: StressObservation };
 
-function Counterexample({ title, item, view, stale, actions, original, children }: {
+function Counterexample({ title, item, view, stale, actions, original, children, headingRef }: {
   title: string; item: StressCounterexample; view: ExampleView; stale: boolean;
-  actions?: React.ReactNode; children?: React.ReactNode; original?: boolean;
+  actions?: React.ReactNode; children?: React.ReactNode; original?: boolean; headingRef?: Ref<HTMLHeadingElement>;
 }) {
   const titleId = useId();
   const format = item.snapshot.answerFormat;
   return <article className="stress-counterexample" aria-labelledby={titleId}>
-    <header><h3 id={titleId}>{title}</h3><span>第 {item.round} 轮 · {failureText[item.kind]}</span></header>
+    <header><h3 id={titleId} ref={headingRef}>{title}</h3><span>第 {item.round} 轮 · {failureText[item.kind]}</span></header>
     {original && <p className="stress-note">原始反例</p>}
     {stale && <p className="stress-stale">此反例使用先前的题面、代码或配置。</p>}
     <div className="stress-counterexample-values">
@@ -169,8 +169,10 @@ export function StressPanel({ api, context, controls, editingLocked, blocked, ca
   const [aiIntent, setAiIntent] = useState<AiIntent | null>(null);
   const [error, setError] = useState('');
   const [notification, setNotification] = useState('');
+  const reducedHeading = useRef<HTMLHeadingElement>(null);
+  const revealReduction = useRef<{ runId: string; context: StressContext; trigger: HTMLButtonElement } | null>(null);
   const { activeTask, currentTask, currentFinish, currentLoad, counterexample, stopError } = controls;
-  const { problemId, problemVersion, answerFormat, scopeId } = context;
+  const { problemId, problemVersion, answerFormat, scopeId, candidateCode, candidateLanguage } = context;
   const aiRequest = useMemo<StressAiRequest | null>(() => {
     if (!aiIntent || aiIntent.ownerVersion !== problemVersion || aiIntent.ownerScope !== scopeId) return null;
     const scope = { problemId, problemVersion, answerFormat };
@@ -181,6 +183,21 @@ export function StressPanel({ api, context, controls, editingLocked, blocked, ca
   }, [aiIntent, problemId, problemVersion, answerFormat, scopeId]);
   useEffect(() => { setAiIntent(null); }, [problemVersion, scopeId]);
   useEffect(() => { if (currentLoad?.kind !== 'ready') setAiIntent(null); }, [currentLoad?.kind]);
+  useLayoutEffect(() => {
+    const pending = revealReduction.current;
+    if (!pending) return;
+    if (pending.context.problemVersion !== problemVersion || pending.context.scopeId !== scopeId
+      || pending.context.candidateCode !== candidateCode || pending.context.candidateLanguage !== candidateLanguage) {
+      revealReduction.current = null;
+      return;
+    }
+    if (currentTask || !currentFinish) return;
+    revealReduction.current = null;
+    if (currentFinish.kind !== 'result' || currentFinish.result.runId !== pending.runId
+      || currentFinish.result.status !== 'counterexample' || !currentFinish.result.reduction) return;
+    const active = document.activeElement;
+    if (active === pending.trigger || active === document.body) reducedHeading.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [currentTask, currentFinish, problemVersion, scopeId, candidateCode, candidateLanguage]);
   if (!currentLoad || currentLoad.kind === 'loading') return <p className="stress-note" role="status">正在读取对拍配置…</p>;
   if (currentLoad.kind === 'failed') return <div className="stress-unavailable" role="alert"><p>{currentLoad.message}</p><button type="button" className="button" onClick={controls.retryRead}>重新读取</button></div>;
   const config = currentLoad.config;
@@ -203,7 +220,7 @@ export function StressPanel({ api, context, controls, editingLocked, blocked, ca
   const canUseCurrent = !actionLocked && !unsupported && !missingCode && !comparisonDraft;
   const canShrink = counterexample && (counterexample.snapshot.config.generator?.kind !== 'script');
 
-  function start(kind: StressStart['kind'], useReduced = false) {
+  function start(kind: StressStart['kind'], useReduced = false, trigger?: HTMLButtonElement) {
     if (actionLocked || !canStart()) return;
     if (kind === 'generate' ? !canGenerate : !counterexample) return;
     if (kind === 'current' && !canUseCurrent) return;
@@ -216,9 +233,11 @@ export function StressPanel({ api, context, controls, editingLocked, blocked, ca
       const runConfig = original?.config ?? validateStressConfig(config);
       const adapter = context.adapter?.kind === 'design' ? undefined : context.adapter;
       const snapshot: StressSnapshot = original ?? { problemId, problemVersion, answerFormat, candidateLanguage, candidateCode, config: runConfig, adapter, acmCompare };
+      const runId = crypto.randomUUID();
+      if (kind === 'shrink' && trigger) revealReduction.current = { runId, context, trigger };
       setError(''); setNotification('');
       void controls.start({ problemId, problemVersion, answerFormat, scopeId, candidateLanguage, candidateCode, config: runConfig, acmCompare,
-        runId: crypto.randomUUID(), kind, ...(kind !== 'generate' && counterexample ? { counterexampleId: counterexample.runId, useReduced } : {}) }, snapshot, counterexample ?? undefined);
+        runId, kind, ...(kind !== 'generate' && counterexample ? { counterexampleId: counterexample.runId, useReduced } : {}) }, snapshot, counterexample ?? undefined);
     } catch (error) { setError(errorText(error)); }
   }
 
@@ -281,7 +300,7 @@ export function StressPanel({ api, context, controls, editingLocked, blocked, ca
 
   function actions(item: StressCounterexample, view: ExampleView, useReduced: boolean) {
     return <div className="stress-replay-actions">
-      {!useReduced && <button type="button" className="button" disabled={actionLocked || !canShrink} onClick={() => start('shrink')}
+      {!useReduced && <button type="button" className="button" disabled={actionLocked || !canShrink} onClick={event => start('shrink', false, event.currentTarget)}
         title={canShrink ? undefined : '当前脚本反例没有结构契约，支持原样重放'}>缩小反例</button>}
       <button type="button" className="button" onClick={() => { void copy(item, view, useReduced); }}>复制反例</button>
       <button type="button" className="button" disabled={actionLocked} onClick={() => setPreview({ item, view, useReduced })}>填入本地测试</button>
@@ -334,7 +353,7 @@ export function StressPanel({ api, context, controls, editingLocked, blocked, ca
         actions={actions(counterexample, original, false)}>
         {!canShrink && <p className="stress-note">此脚本生成的输入可以原样重放。</p>}
       </Counterexample>
-      {counterexample.reduction && <Counterexample title="最小已验证反例" item={counterexample} view={counterexample.reduction}
+      {counterexample.reduction && <Counterexample title="最小已验证反例" item={counterexample} view={counterexample.reduction} headingRef={reducedHeading}
         stale={snapshotStale(counterexample.snapshot, context, config)} actions={actions(counterexample, counterexample.reduction, true)}>
         <p className="stress-note">检查 {counterexample.reduction.attempts} 次 · {Math.round(counterexample.reduction.elapsedMs)} ms · {counterexample.reduction.reason}</p>
       </Counterexample>}

@@ -17,6 +17,7 @@ const runtimeRoot = resolve(process.env.ALGOPRACTICE_RUNTIME_DIR ?? join(root, '
 const samples = 20;
 const p95TargetMs = 3000;
 const enforceP95 = process.env.ALGOPRACTICE_STRESS_SHRINK_TIMING_REPORT_ONLY !== '1';
+const viewport = { width: 760, height: 620, deviceScaleFactor: 1, mobile: false };
 const student = 'class Solution:\n    def solve(self, value):\n        return 0 if len(value) >= 4 else 1\n';
 const oracle = 'class Solution:\n    def solve(self, value):\n        return 1\n';
 const fixtures = [
@@ -26,9 +27,9 @@ const fixtures = [
     template: { ...defaultStressTemplate('string'), minSize: 1, maxSize: 8, alphabet: 'a' } },
 ];
 const log = { test: 'Electron workbench click to visible reduced counterexample', platform: platform(), arch: arch(), release: release(),
-  packaged: Boolean(packagedApp), samplesPerTemplate: samples, seed: 4, runtimeRoot, percentileMethod: 'nearest rank',
+  packaged: Boolean(packagedApp), viewport, samplesPerTemplate: samples, seed: 4, runtimeRoot, percentileMethod: 'nearest rank',
   correctness: 'failed', timing: { p95TargetMs, enforced: enforceP95 }, scenarios: [], rendererErrors: [] };
-let app;
+let app, page, activeSample;
 try {
   const store = new PracticeStore(join(profile, 'practice.sqlite'));
   try {
@@ -42,9 +43,10 @@ try {
   delete env.ELECTRON_RUN_AS_NODE;
   app = await electron.launch({ executablePath: packagedApp || require('electron'), args: packagedApp ? [] : [root], cwd: root, env, timeout: 60_000 });
   assert.equal(await app.evaluate(({ app }) => app.isPackaged), Boolean(packagedApp));
-  const page = await app.firstWindow();
+  page = await app.firstWindow();
   page.on('pageerror', error => log.rendererErrors.push(error.message));
-  await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setSize(1450, 950); });
+  const cdp = await app.context().newCDPSession(page);
+  await cdp.send('Emulation.setDeviceMetricsOverride', viewport);
   const invoke = (name, ...args) => page.evaluate(([name, args]) => window.algo[name](...args), [name, args]);
   await page.getByRole('navigation', { name: '主导航' }).waitFor();
   const environment = await invoke('environment');
@@ -73,6 +75,7 @@ try {
     log.scenarios.push(scenario);
     let previousId;
     for (let i = 0; i < samples; i++) {
+      activeSample = { problemId: fixture.id, index: i + 1, phase: 'generate' };
       await start.click();
       await page.waitForFunction(previous => {
         const terminal = document.querySelector('.stress-terminal[data-status="counterexample"]');
@@ -84,33 +87,41 @@ try {
       assert.equal(raw.reduction, undefined);
       assert.equal(raw.candidate.actual, 0);
       assert.equal(raw.oracle.actual, 1);
+      Object.assign(activeSample, { phase: 'shrink', runId: raw.runId });
       const shrink = original.getByRole('button', { name: '缩小反例', exact: true });
       await shrink.evaluate(button => {
-        window.shrinkVisibleMs = null;
+        const measurement = window.shrinkMeasurement = { clicked: false, renderedMs: null, visibleMs: null, intersectionRatio: null };
         button.addEventListener('click', () => {
           const began = performance.now();
+          measurement.clicked = true;
+          const panel = button.closest('.stress-panel');
+          const reveal = new IntersectionObserver(([entry]) => {
+            measurement.intersectionRatio = entry.intersectionRatio;
+            if (entry.intersectionRatio < .95) return;
+            reveal.disconnect();
+            requestAnimationFrame(() => requestAnimationFrame(() => { measurement.visibleMs = performance.now() - began; }));
+          }, { threshold: [.95] });
           const observe = new MutationObserver(() => {
-            const heading = [...document.querySelectorAll('.stress-counterexample h3')].find(element => element.textContent === '最小已验证反例');
-            if (!heading || document.querySelector('.stress-progress')) return;
-            const clip = document.querySelector('.results-pane').getBoundingClientRect();
-            const box = heading.getBoundingClientRect();
-            if (!box.width || box.top >= clip.bottom || box.bottom <= clip.top) return;
+            const heading = [...panel.querySelectorAll('.stress-counterexample h3')].find(element => element.textContent === '最小已验证反例');
+            if (!heading || panel.querySelector('.stress-progress')) return;
+            measurement.renderedMs = performance.now() - began;
             observe.disconnect();
-            requestAnimationFrame(() => requestAnimationFrame(() => { window.shrinkVisibleMs = performance.now() - began; }));
+            reveal.observe(heading);
           });
-          observe.observe(document.querySelector('.stress-panel'), { childList: true, subtree: true, attributes: true });
-        }, { once: true });
+          observe.observe(panel, { childList: true, subtree: true, attributes: true });
+        }, { capture: true, once: true });
       });
       await shrink.click();
-      await page.waitForFunction(() => window.shrinkVisibleMs !== null);
+      await page.waitForFunction(() => window.shrinkMeasurement.visibleMs !== null);
       await reduced.waitFor();
-      const elapsedMs = await page.evaluate(() => window.shrinkVisibleMs);
+      const measurement = await page.evaluate(() => window.shrinkMeasurement);
       const result = (await invoke('stressState', fixture.id, 'function')).counterexample;
       assert.deepEqual(result.input, raw.input);
       assert.deepEqual(result.reduction.input.args[0], fixture.minimum);
       assert.equal(result.reduction.candidate.actual, 0);
       assert.equal(result.reduction.oracle.actual, 1);
-      scenario.samples.push({ visibleMs: Math.round(elapsedMs), attempts: result.reduction.attempts, engineMs: result.reduction.elapsedMs,
+      scenario.samples.push({ visibleMs: Math.round(measurement.visibleMs), renderedMs: Math.round(measurement.renderedMs),
+        attempts: result.reduction.attempts, engineMs: result.reduction.elapsedMs,
         input: raw.input, reducedInput: result.reduction.input, candidate: result.reduction.candidate.actual, oracle: result.reduction.oracle.actual,
         reason: result.reduction.reason });
       previousId = raw.runId;
@@ -129,7 +140,21 @@ try {
   }
   log.result = 'passed';
 } catch (error) {
-  log.result = 'failed'; log.error = error.stack; throw error;
+  log.result = 'failed'; log.error = error.stack;
+  log.failure = { sample: activeSample, screen: await page?.evaluate(async problemId => {
+    const pane = document.querySelector('.results-pane');
+    const heading = [...document.querySelectorAll('.stress-counterexample h3')].find(element => element.textContent === '最小已验证反例');
+    const terminal = document.querySelector('.stress-terminal');
+    const state = problemId ? await window.algo.stressState(problemId, 'function').catch(error => ({ error: String(error) })) : undefined;
+    return { viewport: { width: innerWidth, height: innerHeight, devicePixelRatio }, measurement: window.shrinkMeasurement,
+      pane: pane && { rect: pane.getBoundingClientRect().toJSON(), top: pane.scrollTop, height: pane.clientHeight, contentHeight: pane.scrollHeight },
+      heading: heading?.getBoundingClientRect().toJSON(), activeElement: document.activeElement?.outerHTML.slice(0, 240),
+      terminal: terminal && { status: terminal.dataset.status, runId: terminal.dataset.runId, text: terminal.textContent },
+      progress: document.querySelector('.stress-progress')?.textContent,
+      alerts: [...document.querySelectorAll('.stress-panel [role=alert]')].map(element => element.textContent),
+      storedRunId: state?.counterexample?.runId, storedReduction: state?.counterexample?.reduction, stateError: state?.error };
+  }, activeSample?.problemId).catch(error => ({ error: String(error) })) };
+  throw error;
 } finally {
   if (app) await app.close();
   await mkdir(dirname(destination), { recursive: true });

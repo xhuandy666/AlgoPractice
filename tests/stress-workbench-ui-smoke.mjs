@@ -57,7 +57,8 @@ try {
     const preparedAi = new Map(), pendingAi = new Map();
     let pendingShrink;
     window.stressFixture = { calls, states, personals, drafts, holdShrink: true, nodePath: null, aiMode: 'success',
-      replyAi: id => { pendingAi.get(id)?.(); pendingAi.delete(id); } };
+      replyAi: id => { pendingAi.get(id)?.(); pendingAi.delete(id); },
+      replyShrink: () => { pendingShrink(false); pendingShrink = null; } };
     window.algo = {
       environment: async () => ({ application: 'test' }), libraryIndex: async () => ({ problems, totalProblems: problems.length, lists: [], jobs: [] }),
       problemPage: async filter => pageOf(problems.filter(p => (!filter.ids || filter.ids.includes(p.id)) && (!filter.search || p.content.title.includes(filter.search))),
@@ -468,6 +469,24 @@ try {
   assert.equal(await page.evaluate(() => window.stressFixture.states['array-total:function'].config.config.oracleCode), reviewedReference);
   assert.equal((await getCalls('startStress')).length, runCount);
   pass('请求期间目标草稿发生新编辑时保留可复制的 AI 预览并阻止覆盖');
+
+  if (!(await details.evaluate(element => element.open))) await details.locator('summary').click();
+  await generator.selectOption('array');
+  await start.click();
+  await reduced.waitFor({ state: 'detached' });
+  await original.getByRole('button', { name: '缩小反例', exact: true }).click();
+  await page.getByRole('button', { name: '立即停止', exact: true }).waitFor();
+  const editor = page.locator('.coding-pane > .editor-host .monaco-editor [role=textbox]');
+  await paste('.coding-pane > .editor-host', fixedCode + '# 缩减期间继续编辑\n');
+  const resultPane = page.getByRole('region', { name: '测试结果', exact: true });
+  const scrollBefore = await resultPane.evaluate(pane => { pane.scrollTop = 0; return pane.scrollTop; });
+  assert.equal(await editor.evaluate(element => element === document.activeElement), true);
+  await page.evaluate(() => window.stressFixture.replyShrink());
+  await reduced.waitFor();
+  assert.equal(await editor.evaluate(element => element === document.activeElement), true);
+  assert.equal(await resultPane.evaluate(pane => pane.scrollTop), scrollBefore);
+  pass('缩减完成时保留正在编辑的焦点和结果窗格滚动位置');
+
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ result: 'passed', checks: steps.length }));
 } catch (error) {
