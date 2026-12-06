@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { getEventListeners } from 'node:events';
 import os from 'node:os';
@@ -234,8 +234,20 @@ test('a pending Go marker is not ready or uninstallable; ready managed caches co
     const manager = new RuntimeManager({ root }); assert.equal((await manager.details('go')).managed.canUninstall, false);
     assert.equal((await inspectRuntime('go', { root })).status, 'error');
     marker.warmState = 'ready'; await writeFile(path.join(directory, '.algopractice-runtime.json'), JSON.stringify(marker));
-    await mkdir(path.join(directory, '.algopractice-cache')); await writeFile(path.join(directory, '.algopractice-cache', 'synthetic-cache'), Buffer.alloc(4096));
-    const details = await manager.details('go', true); assert.equal(details.managed.owned, true); assert.ok(details.managed.logicalBytes! >= 4096);
+    const cache = path.join(directory, '.algopractice-cache');
+    const first = path.join(cache, 'synthetic-cache');
+    const second = path.join(cache, 'independent-cache');
+    await mkdir(cache);
+    await writeFile(first, '');
+    await writeFile(second, '');
+    await link(first, path.join(cache, 'same-cache-hardlink'));
+    const before = (await manager.details('go', true)).managed;
+    assert.notEqual(before.logicalBytes, null, before.sizeError);
+    await writeFile(first, Buffer.alloc(4096));
+    await writeFile(second, Buffer.alloc(1024));
+    const after = (await manager.details('go', true)).managed;
+    assert.equal(after.owned, true);
+    assert.equal(after.logicalBytes, before.logicalBytes! + 5120, after.sizeError);
     await manager.uninstall('go'); assert.deepEqual(await readdir(root), []);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

@@ -59,11 +59,14 @@ async function directorySize(directory: string): Promise<{ logicalBytes: number;
   const pending = [directory], inodes = new Set<string>(), deadline = Date.now() + 10000;
   while (pending.length) {
     if (++count > 150000 || Date.now() > deadline) throw new Error('Runtime size measurement exceeded its bounded budget; size is unknown.');
-    const file = pending.pop()!, info = await lstat(file), key = `${info.dev}:${info.ino}`;
-    // A runtime can contain hard links; count their allocation only once.
-    if (info.ino !== 0 && inodes.has(key)) continue;
-    if (info.ino !== 0) inodes.add(key);
-    logicalBytes += info.size; diskBytes += typeof info.blocks === 'number' ? info.blocks * 512 : info.size;
+    const file = pending.pop()!, info = await lstat(file, { bigint: true });
+    // Windows file IDs can exceed the precise integer range of a JavaScript number.
+    if (info.isFile() && info.nlink > 1n && info.ino !== 0n) {
+      const key = `${info.dev}:${info.ino}`;
+      if (inodes.has(key)) continue;
+      inodes.add(key);
+    }
+    logicalBytes += Number(info.size); diskBytes += typeof info.blocks === 'bigint' ? Number(info.blocks * 512n) : Number(info.size);
     if (info.isDirectory() && !info.isSymbolicLink()) for (const name of await readdir(file)) pending.push(path.join(file, name));
   }
   return { logicalBytes, diskBytes };
