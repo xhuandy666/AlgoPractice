@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { DesktopBridge } from '../shared/bridge';
 import type { ConfirmNoteInput, Note, NoteListItem, SaveNoteInput } from '../shared/learning';
 import { MarkdownEditor } from './MarkdownEditor';
@@ -11,10 +11,11 @@ type PendingWrite = { revision: number } & ({ kind: 'save'; input: SaveNoteInput
 const emptyDraft = (): Draft => ({ title: '', markdown: '', tags: [], attachmentHashes: [], version: 0, state: 'draft' });
 const fromNote = (note: Note): Draft => ({ noteId: note.id, title: note.current.title, markdown: note.current.markdown, tags: note.current.tags, attachmentHashes: note.current.attachmentHashes, version: note.latestVersion, state: note.current.state });
 
-export function WorkbenchNoteDialog({ api, problem, initialNoteId, onClose, onError }: {
-  api: DesktopBridge | undefined; problem: { id: string; title: string }; initialNoteId?: string; onClose: () => void; onError: (message: string) => void;
+export function WorkbenchNoteDialog({ api, problem, initialNoteId, active, expanded, onExpandedChange, onClose, onError }: {
+  api: DesktopBridge; problem: { id: string; title: string }; initialNoteId?: string; active: boolean;
+  expanded: boolean; onExpandedChange: (expanded: boolean) => void; onClose: () => void; onError: (message: string) => void;
 }) {
-  const headingId = useId(); const dialog = useRef<HTMLDialogElement>(null); const titleInput = useRef<HTMLInputElement>(null);
+  const headingId = useId(); const dialog = useRef<HTMLDialogElement>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft); const current = useRef(draft);
   const [loadFailed, setLoadFailed] = useState(false);
   const [notes, setNotes] = useState<NoteListItem[]>([]); const [loading, setLoading] = useState(true);
@@ -28,8 +29,7 @@ export function WorkbenchNoteDialog({ api, problem, initialNoteId, onClose, onEr
   const clearTimers = useCallback(() => { if (timer.current) clearTimeout(timer.current); if (maxWait.current) clearTimeout(maxWait.current); timer.current = maxWait.current = null; }, []);
   const persist = useCallback(async (confirm = false) => {
     clearTimers();
-    if (inFlight.current) await inFlight.current;
-    if (!api) { if (dirty.current !== saved.current) throw new Error('请在桌面应用中保存笔记。'); return; }
+    while (inFlight.current) await inFlight.current;
     const task = (async () => {
       while (pending.current || dirty.current !== saved.current || (confirm && current.current.state !== 'confirmed')) {
         const value = current.current;
@@ -66,15 +66,12 @@ export function WorkbenchNoteDialog({ api, problem, initialNoteId, onClose, onEr
 
   useEffect(() => {
     mounted.current = true;
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const element = dialog.current; element?.showModal();
     const remove = registerPendingSave(`题目笔记 ${problem.id}`, () => persist());
-    return () => { mounted.current = false; remove(); clearTimers(); element?.close(); previousFocus?.focus({ preventScroll: true }); };
+    return () => { mounted.current = false; remove(); clearTimers(); };
   }, [persist, clearTimers, problem.id]);
   useEffect(() => {
     let alive = true;
     void (async () => {
-      if (!api) return;
       // The first user draft in descending update order is the one to resume.
       const rows: NoteListItem[] = []; let offset = 0; let candidate: NoteListItem | undefined;
       do {
@@ -91,7 +88,13 @@ export function WorkbenchNoteDialog({ api, problem, initialNoteId, onClose, onEr
     })().catch(error => { if (alive) { setLoadFailed(true); setStatus('读取失败'); setFailure('未能读取本题笔记，关闭后可重新打开。'); report.current(errorText(error)); } }).finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
   }, [api, problem.id, initialNoteId]);
-  useLayoutEffect(() => { if (!loading) titleInput.current?.focus({ preventScroll: true }); }, [loading]);
+
+  function setExpanded(value: boolean) {
+    const element = dialog.current;
+    if (!element) return;
+    if (value) element.showModal(); else element.close();
+    onExpandedChange(value);
+  }
 
   function edit(patch: Partial<Pick<Draft, 'title' | 'markdown'>>) {
     if (operation.current || loading || loadFailed || editsFrozen()) return;
@@ -109,21 +112,26 @@ export function WorkbenchNoteDialog({ api, problem, initialNoteId, onClose, onEr
   function close() { void action(async () => { await persist(); onClose(); }); }
   async function select(noteId?: string) {
     await persist();
-    const detail = noteId ? await api?.note(noteId) : null;
-    if (noteId && !detail) throw new Error('该笔记已不存在，请重新打开笔记窗口。');
+    const detail = noteId ? await api.note(noteId) : null;
+    if (noteId && !detail) throw new Error('该笔记已不存在，请重新打开记笔记页签。');
     if (detail && (detail.kind !== 'problem' || detail.subjectId !== problem.id)) throw new Error('该笔记不属于当前题目。');
     const value = detail ? fromNote(detail) : emptyDraft();
     current.current = value; setDraft(value); dirty.current = saved.current = 0; pending.current = null;
     setFailure(''); setStatus(detail ? detail.current.state === 'confirmed' ? '已保存的笔记' : '已恢复草稿' : '');
   }
-  const disabled = loading || loadFailed || busy || frozen || !api;
+  const disabled = loading || loadFailed || busy || frozen;
   const hasContent = Boolean(draft.title.trim() || draft.markdown.trim() || draft.attachmentHashes.length);
-  return <dialog ref={dialog} className="workbench-note-dialog" aria-labelledby={headingId} onCancel={event => { event.preventDefault(); close(); }}>
-    <div className="workbench-note-header"><div><span className="workbench-note-eyebrow">题目笔记</span><h2 id={headingId}>记笔记</h2><p className="workbench-note-subject">{problem.title}</p></div><button type="button" className="workbench-note-close" aria-label="关闭笔记" disabled={busy || frozen} onClick={close}>×</button></div>
+  return <dialog ref={dialog} className="workbench-note-dialog" hidden={!active} role={expanded ? 'dialog' : 'region'} aria-labelledby={headingId}
+    onCancel={event => { event.preventDefault(); setExpanded(false); }}
+    onKeyDown={event => { if (!expanded && event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); close(); } }}>
+    <div className="workbench-note-header">
+      <div><h2 id={headingId}>题目笔记</h2><p className="workbench-note-subject">{problem.title}</p></div>
+      <button type="button" className="button workbench-note-resize" aria-pressed={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '恢复侧栏' : '放大'}</button>
+    </div>
     <div className="workbench-note-content">
       {notes.length > 0 && <details className="workbench-note-library"><summary>本题笔记 <span>{notes.length}</span></summary><div className="workbench-note-picker"><label>打开笔记<select aria-label="本题笔记" value={draft.noteId || ''} disabled={disabled} onChange={event => { const id = event.target.value; void action(() => select(id || undefined)); }}><option value="">新笔记</option>{notes.map(note => <option key={note.id} value={note.id}>{note.current.title} · {note.current.state === 'confirmed' ? '已保存' : '草稿'} · {dateTime(note.updatedAt)}</option>)}</select></label><button type="button" className="text-button" disabled={disabled} onClick={() => { void action(() => select()); }}>新笔记</button></div></details>}
-      <label className="workbench-note-title">标题 <span>可选</span><input ref={titleInput} autoFocus aria-label="笔记标题（可选）" value={draft.title} maxLength={300} disabled={disabled} placeholder="留空时根据正文或题目命名" onChange={event => edit({ title: event.target.value })} /></label>
-      <MarkdownEditor value={draft.markdown} disabled={disabled} onChange={markdown => edit({ markdown })} onOpenLink={url => { void api?.openWebLink(url).catch(error => report.current(errorText(error))); }} onAttachment={hash => { void api?.exportAttachment(hash).catch(error => report.current(errorText(error))); }} />
+      <label className="workbench-note-title">标题 <span>可选</span><input aria-label="笔记标题（可选）" value={draft.title} maxLength={300} disabled={disabled} placeholder="留空时根据正文或题目命名" onChange={event => edit({ title: event.target.value })} /></label>
+      <MarkdownEditor value={draft.markdown} rows={expanded ? 14 : 7} disabled={disabled} onChange={markdown => edit({ markdown })} onOpenLink={url => { void api.openWebLink(url).catch(error => report.current(errorText(error))); }} onAttachment={hash => { void api.exportAttachment(hash).catch(error => report.current(errorText(error))); }} />
     </div>
     <div className="workbench-note-footer"><div className="workbench-note-save-state" role="status"><span className={failure ? 'error-text' : 'local-status'}>{loading ? '正在读取笔记…' : status || '自动保存草稿'}</span>{failure && <span className="error-text">{failure}</span>}</div><div className="compact-actions">{failure && !loadFailed && <button className="text-button" disabled={disabled} onClick={() => { void action(() => persist()); }}>重试保存</button>}<button className="button" disabled={busy || frozen} onClick={close}>关闭</button><button className="button primary" disabled={disabled || !hasContent} onClick={() => { void action(async () => { await persist(true); onClose(); }); }}>保存笔记</button></div></div>
   </dialog>;

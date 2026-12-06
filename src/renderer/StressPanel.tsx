@@ -319,6 +319,7 @@ export function StressPanel({ api, context, controls, editingLocked, blocked, ca
   const compared = currentTask?.progress;
   const phaseLabel = compared?.phase === 'preparing' ? '正在准备程序' : compared?.phase === 'generating' ? '正在生成输入' : currentTask ? runLabel[currentTask.kind] : '';
   return <section className="stress-panel" aria-label="对拍">
+    <p className="stress-note">用相同的输入逐组运行你的代码和参考解，找出第一个结果不同的用例。</p>
     <div className="stress-main-actions">
       <button type="button" className={currentTask ? 'button stress-stop' : 'button primary'} disabled={currentTask ? currentTask.stopping : !canGenerate}
         onClick={() => { if (currentTask) void controls.stop(); else start('generate'); }}>

@@ -207,6 +207,8 @@ try {
     if (await button.isVisible()) await button.click();
   }
   await tab('对拍').click();
+  await page.getByRole('region', { name: '对拍', exact: true })
+    .getByText('用相同的输入逐组运行你的代码和参考解，找出第一个结果不同的用例。', { exact: true }).waitFor();
   assert.deepEqual(await page.getByRole('combobox', { name: '参考解语言', exact: true }).locator('option').evaluateAll(options => options.map(x => x.value)),
     ['python', 'java', 'go', 'cpp']);
   await page.getByRole('button', { name: '从本题历史导入', exact: true }).click();

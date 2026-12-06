@@ -124,18 +124,19 @@ async function currentCodeUnchanged(before) {
   assert.equal(await page.locator('.coding-pane > .editor-host .view-lines').innerText(), before);
   assert.equal(await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '练习工作台', exact: true }).getAttribute('aria-current'), 'page');
 }
-const dialog = () => page.getByRole('dialog', { name: '记笔记', exact: true });
+const notePane = () => page.getByRole('region', { name: '题目笔记', exact: true });
+const expandedNote = () => page.getByRole('dialog', { name: '题目笔记', exact: true });
 async function openNote() {
   await page.getByRole('button', { name: '记笔记', exact: true }).first().click();
-  await dialog().waitFor();
-  await dialog().getByRole('textbox', { name: 'Markdown 正文', exact: true }).waitFor();
-  await until(async () => dialog().getByRole('textbox', { name: '笔记标题（可选）', exact: true }).evaluate(element => !element.disabled && element === document.activeElement), 'note loading completes and initializes focus');
+  await notePane().waitFor();
+  await notePane().getByRole('textbox', { name: 'Markdown 正文', exact: true }).waitFor();
+  await until(async () => notePane().getByRole('textbox', { name: '笔记标题（可选）', exact: true }).evaluate(element => !element.disabled), 'note loading completes');
   await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
 }
 async function formatSelection(action, text) {
-  const body = dialog().getByRole('textbox', { name: 'Markdown 正文', exact: true });
+  const body = notePane().getByRole('textbox', { name: 'Markdown 正文', exact: true });
   await body.evaluate((element, selected) => { element.focus(); const start = element.value.indexOf(selected); if (start < 0) throw new Error('Selection text missing'); element.setSelectionRange(start, start + selected.length); }, text);
-  await dialog().getByRole('toolbar', { name: 'Markdown 格式' }).getByRole('button', { name: action, exact: true }).click();
+  await notePane().getByRole('toolbar', { name: 'Markdown 格式' }).getByRole('button', { name: action, exact: true }).click();
   await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
 }
 
@@ -161,70 +162,101 @@ try {
   pass('History pagination returns all 48 local and official snapshots across two prior practices');
 
   await openNote();
-  assert.equal(await dialog().getByRole('textbox', { name: '笔记标题（可选）', exact: true }).inputValue(), '');
-  assert.ok((await dialog().innerText()).includes(fixture.problem.title));
-  assert.equal(await dialog().getByRole('combobox').count(), 0, 'Current problem binding does not require a picker');
-  const body = dialog().getByRole('textbox', { name: 'Markdown 正文', exact: true });
+  assert.equal(await expandedNote().count(), 0);
+  await page.getByRole('region', { name: '题目描述', exact: true }).locator('h2').first().click();
+  await page.locator('.coding-pane > .editor-host [role=textbox]').focus();
+  assert.equal(await notePane().evaluate(element => element.closest('.history-pane') !== null && !element.open), true);
+  assert.equal(await notePane().getByRole('textbox', { name: '笔记标题（可选）', exact: true }).inputValue(), '');
+  assert.ok((await notePane().innerText()).includes(fixture.problem.title));
+  assert.equal(await notePane().getByRole('combobox').count(), 0, 'Current problem binding does not require a picker');
+  const body = notePane().getByRole('textbox', { name: 'Markdown 正文', exact: true });
   await body.fill('循环不变量\n\n每步累加，保持总和。');
   await formatSelection('二级标题', '循环不变量');
   await formatSelection('加粗', '每步累加');
   await formatSelection('斜体', '保持总和');
   const markdown = await body.inputValue();
   assert.match(markdown, /## 循环不变量/); assert.match(markdown, /\*\*每步累加\*\*/); assert.match(markdown, /\*保持总和\*/);
-  await dialog().getByRole('button', { name: '预览', exact: true }).click();
-  await dialog().getByRole('heading', { name: '循环不变量', level: 2 }).waitFor();
-  assert.equal(await dialog().locator('strong').filter({ hasText: '每步累加' }).count(), 1);
-  assert.equal(await dialog().locator('em').filter({ hasText: '保持总和' }).count(), 1);
-  await dialog().getByRole('button', { name: '编辑', exact: true }).click();
+  await notePane().getByRole('button', { name: '预览', exact: true }).click();
+  await notePane().getByRole('heading', { name: '循环不变量', level: 2 }).waitFor();
+  assert.equal(await notePane().locator('strong').filter({ hasText: '每步累加' }).count(), 1);
+  assert.equal(await notePane().locator('em').filter({ hasText: '保持总和' }).count(), 1);
+  await notePane().getByRole('button', { name: '编辑', exact: true }).click();
+  await body.evaluate(element => { window.noteTextarea = element; });
+  await page.getByRole('button', { name: '运行记录', exact: true }).click();
+  await notePane().waitFor({ state: 'hidden' });
+  await openNote();
+  assert.equal(await body.inputValue(), markdown);
+  assert.equal(await body.evaluate(element => element === window.noteTextarea), true);
+  await shot('note-sidebar.png');
+  for (const width of [320, 820]) {
+    await viewport(width);
+    const bounds = await notePane().boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
+  }
+  await viewport(1440);
+  await page.getByRole('button', { name: '收起记录', exact: true }).click();
+  await notePane().waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '展开记录', exact: true }).click();
+  assert.equal(await body.inputValue(), markdown);
+  await notePane().getByRole('button', { name: '放大', exact: true }).click();
+  await expandedNote().waitFor();
   for (const width of [320, 820, 1440]) {
     await viewport(width);
-    const bounds = await dialog().boundingBox(); assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
+    const bounds = await expandedNote().boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
   }
-  await dialog().getByRole('textbox', { name: '笔记标题（可选）', exact: true }).focus();
+  await expandedNote().getByRole('textbox', { name: '笔记标题（可选）', exact: true }).focus();
   for (let index = 0; index < 24; index++) {
-    await page.keyboard.press('Tab'); assert.equal(await dialog().evaluate(element => element.contains(document.activeElement)), true, 'Focus stays inside the note dialog');
+    await page.keyboard.press('Tab');
+    assert.equal(await expandedNote().evaluate(element => element.contains(document.activeElement)), true);
   }
-  await shot('note-dialog.png');
-  await dialog().getByRole('button', { name: '保存笔记', exact: true }).click();
-  await dialog().waitFor({ state: 'hidden' });
+  await shot('note-expanded.png');
+  await page.keyboard.press('Escape');
+  await expandedNote().waitFor({ state: 'hidden' });
+  await notePane().waitFor();
+  assert.equal(await body.inputValue(), markdown);
+  assert.equal(await body.evaluate(element => element === window.noteTextarea), true);
+  pass('Notes open beside the code and statement, resume across tabs, and keep the same editor when expanded or restored');
+  pass('Expanded notes fit 320/820/1440 pixels, trap focus, and return to the sidebar on Escape');
+  await notePane().getByRole('button', { name: '保存笔记', exact: true }).click();
+  await notePane().waitFor({ state: 'hidden' });
   note = (await api('notes', { subjectId: fixture.problem.id })).find(item => item.current.markdown === markdown);
   assert.ok(note); assert.equal(note.subjectId, fixture.problem.id); assert.equal(note.kind, 'problem'); assert.ok(note.current.title.trim());
   assert.equal(note.current.state, 'confirmed');
   await currentCodeUnchanged(editorBefore);
   pass('In-place note binds the current problem, formats selected Markdown, previews, saves with an automatic title, and leaves code/route unchanged', { title: note.current.title });
-  pass('Note dialog fits 320/820/1440 pixels and traps keyboard focus');
 
   await openNote();
-  await dialog().getByText('本题笔记', { exact: false }).first().click();
-  await dialog().getByRole('combobox', { name: '本题笔记', exact: true }).selectOption(note.id);
-  await until(async () => (await dialog().getByRole('textbox', { name: 'Markdown 正文', exact: true }).inputValue()) === markdown, 'saved note content loads');
-  assert.equal(await dialog().getByRole('textbox', { name: 'Markdown 正文', exact: true }).inputValue(), markdown);
-  await page.keyboard.press('Escape'); await dialog().waitFor({ state: 'hidden' });
+  await notePane().getByText('本题笔记', { exact: false }).first().click();
+  await notePane().getByRole('combobox', { name: '本题笔记', exact: true }).selectOption(note.id);
+  await until(async () => (await notePane().getByRole('textbox', { name: 'Markdown 正文', exact: true }).inputValue()) === markdown, 'saved note content loads');
+  assert.equal(await notePane().getByRole('textbox', { name: 'Markdown 正文', exact: true }).inputValue(), markdown);
+  await page.keyboard.press('Escape'); await notePane().waitFor({ state: 'hidden' });
   await currentCodeUnchanged(editorBefore);
   pass('Saved note reopens inside the same workbench; Escape closes safely');
 
   await openNote();
   const unfinished = '稍后继续：为什么空数组的初始和是零？';
-  await dialog().getByRole('textbox', { name: 'Markdown 正文', exact: true }).fill(unfinished);
-  await page.keyboard.press('Escape'); await dialog().waitFor({ state: 'hidden' });
+  await notePane().getByRole('textbox', { name: 'Markdown 正文', exact: true }).fill(unfinished);
+  await page.keyboard.press('Escape'); await notePane().waitFor({ state: 'hidden' });
   draftNote = (await api('notes', { subjectId: fixture.problem.id })).find(item => item.current.markdown === unfinished);
   assert.ok(draftNote); assert.equal(draftNote.current.state, 'draft');
   await openNote();
-  await until(async () => (await dialog().getByRole('textbox', { name: 'Markdown 正文', exact: true }).inputValue()) === unfinished, 'unfinished draft automatically resumes');
+  await until(async () => (await notePane().getByRole('textbox', { name: 'Markdown 正文', exact: true }).inputValue()) === unfinished, 'unfinished draft automatically resumes');
   await app.evaluate(() => { globalThis.workbenchSmoke.failNextNote = true; });
   const recoverable = `${unfinished}\n\n保存失败也不能丢失这段内容。`;
-  await dialog().getByRole('textbox', { name: 'Markdown 正文', exact: true }).fill(recoverable);
-  await dialog().getByRole('button', { name: '保存笔记', exact: true }).click();
-  await dialog().getByRole('button', { name: '重试保存', exact: true }).waitFor();
-  assert.equal(await dialog().isVisible(), true);
-  assert.equal(await dialog().getByRole('textbox', { name: 'Markdown 正文', exact: true }).inputValue(), recoverable);
-  await dialog().getByRole('button', { name: '重试保存', exact: true }).click();
+  await notePane().getByRole('textbox', { name: 'Markdown 正文', exact: true }).fill(recoverable);
+  await notePane().getByRole('button', { name: '保存笔记', exact: true }).click();
+  await notePane().getByRole('button', { name: '重试保存', exact: true }).waitFor();
+  assert.equal(await notePane().isVisible(), true);
+  assert.equal(await notePane().getByRole('textbox', { name: 'Markdown 正文', exact: true }).inputValue(), recoverable);
+  await notePane().getByRole('button', { name: '重试保存', exact: true }).click();
   await until(async () => (await api('note', draftNote.id)).current.markdown === recoverable, 'failed note save retries without losing content');
-  await page.keyboard.press('Escape'); await dialog().waitFor({ state: 'hidden' });
+  await page.keyboard.press('Escape'); await notePane().waitFor({ state: 'hidden' });
   draftNote = await api('note', draftNote.id);
   if (await page.locator('.error-banner').count()) await page.locator('.error-banner').getByRole('button', { name: '收起', exact: true }).click();
   pass('Closing immediately after typing saves the unfinished draft and the next opening resumes it automatically');
-  pass('A deliberately rejected note save keeps the dialog and content; retry writes the same draft successfully');
+  pass('A deliberately rejected note save keeps the panel and content; retry writes the same draft successfully');
 
   // UI contracts are intentionally accessible names, not screen coordinates.
   const history = page.getByRole('region', { name: '提交历史', exact: true });
