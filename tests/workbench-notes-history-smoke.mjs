@@ -250,8 +250,13 @@ try {
   await notePane().getByRole('button', { name: '重试保存', exact: true }).waitFor();
   assert.equal(await notePane().isVisible(), true);
   assert.equal(await notePane().getByRole('textbox', { name: 'Markdown 正文', exact: true }).inputValue(), recoverable);
-  await notePane().getByRole('button', { name: '重试保存', exact: true }).click();
-  await until(async () => (await api('note', draftNote.id)).current.markdown === recoverable, 'failed note save retries without losing content');
+  const retrySave = notePane().getByRole('button', { name: '重试保存', exact: true });
+  await retrySave.focus();
+  await page.keyboard.press('Enter');
+  await notePane().getByRole('status').getByText('草稿已保存', { exact: true }).waitFor();
+  await until(() => notePane().getByRole('button', { name: '关闭', exact: true }).isEnabled(), 'note actions are ready after retry');
+  assert.equal(await notePane().getByRole('heading', { name: '题目笔记', exact: true }).evaluate(element => element === document.activeElement), true);
+  assert.equal((await api('note', draftNote.id)).current.markdown, recoverable);
   await page.keyboard.press('Escape'); await notePane().waitFor({ state: 'hidden' });
   draftNote = await api('note', draftNote.id);
   if (await page.locator('.error-banner').count()) await page.locator('.error-banner').getByRole('button', { name: '收起', exact: true }).click();

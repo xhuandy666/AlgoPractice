@@ -16,6 +16,7 @@ export function WorkbenchNoteDialog({ api, problem, initialNoteId, active, expan
   expanded: boolean; onExpandedChange: (expanded: boolean) => void; onClose: () => void; onError: (message: string) => void;
 }) {
   const headingId = useId(); const dialog = useRef<HTMLDialogElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft); const current = useRef(draft);
   const [loadFailed, setLoadFailed] = useState(false);
   const [notes, setNotes] = useState<NoteListItem[]>([]); const [loading, setLoading] = useState(true);
@@ -110,6 +111,12 @@ export function WorkbenchNoteDialog({ api, problem, initialNoteId, active, expan
     finally { operation.current = false; if (mounted.current) setBusy(false); }
   }
   function close() { void action(async () => { await persist(); onClose(); }); }
+  function retrySave() {
+    void action(async () => {
+      heading.current?.focus({ preventScroll: true });
+      await persist();
+    });
+  }
   async function select(noteId?: string) {
     await persist();
     const detail = noteId ? await api.note(noteId) : null;
@@ -125,7 +132,7 @@ export function WorkbenchNoteDialog({ api, problem, initialNoteId, active, expan
     onCancel={event => { event.preventDefault(); setExpanded(false); }}
     onKeyDown={event => { if (!expanded && event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); close(); } }}>
     <div className="workbench-note-header">
-      <div><h2 id={headingId}>题目笔记</h2><p className="workbench-note-subject">{problem.title}</p></div>
+      <div><h2 id={headingId} ref={heading} tabIndex={-1}>题目笔记</h2><p className="workbench-note-subject">{problem.title}</p></div>
       <button type="button" className="button workbench-note-resize" aria-pressed={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '恢复侧栏' : '放大'}</button>
     </div>
     <div className="workbench-note-content">
@@ -133,6 +140,6 @@ export function WorkbenchNoteDialog({ api, problem, initialNoteId, active, expan
       <label className="workbench-note-title">标题 <span>可选</span><input aria-label="笔记标题（可选）" value={draft.title} maxLength={300} disabled={disabled} placeholder="留空时根据正文或题目命名" onChange={event => edit({ title: event.target.value })} /></label>
       <MarkdownEditor value={draft.markdown} rows={expanded ? 14 : 7} disabled={disabled} onChange={markdown => edit({ markdown })} onOpenLink={url => { void api.openWebLink(url).catch(error => report.current(errorText(error))); }} onAttachment={hash => { void api.exportAttachment(hash).catch(error => report.current(errorText(error))); }} />
     </div>
-    <div className="workbench-note-footer"><div className="workbench-note-save-state" role="status"><span className={failure ? 'error-text' : 'local-status'}>{loading ? '正在读取笔记…' : status || '自动保存草稿'}</span>{failure && <span className="error-text">{failure}</span>}</div><div className="compact-actions">{failure && !loadFailed && <button className="text-button" disabled={disabled} onClick={() => { void action(() => persist()); }}>重试保存</button>}<button className="button" disabled={busy || frozen} onClick={close}>关闭</button><button className="button primary" disabled={disabled || !hasContent} onClick={() => { void action(async () => { await persist(true); onClose(); }); }}>保存笔记</button></div></div>
+    <div className="workbench-note-footer"><div className="workbench-note-save-state" role="status"><span className={failure ? 'error-text' : 'local-status'}>{loading ? '正在读取笔记…' : status || '自动保存草稿'}</span>{failure && <span className="error-text">{failure}</span>}</div><div className="compact-actions">{failure && !loadFailed && <button className="text-button" disabled={disabled} onClick={retrySave}>重试保存</button>}<button className="button" disabled={busy || frozen} onClick={close}>关闭</button><button className="button primary" disabled={disabled || !hasContent} onClick={() => { void action(async () => { await persist(true); onClose(); }); }}>保存笔记</button></div></div>
   </dialog>;
 }
